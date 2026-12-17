@@ -957,6 +957,36 @@ async function deleteJob() {
   showToast("Job deleted.");
 }
 
+async function rescanTicket() {
+  const job = data.jobs.find((item) => item.id === currentEditId);
+  if (!job?.photoId) return;
+  if (!window.confirm("Read the saved ticket photo again and replace any recognized customer, address, or price fields? You can review and correct everything before saving.")) return;
+
+  const button = $("#rescan-ticket");
+  button.disabled = true;
+  button.textContent = "Reading…";
+  try {
+    const photo = await getPhoto(job.photoId);
+    if (!photo) throw new Error("The saved ticket photo could not be found.");
+    const scan = await recognizeTicket(photo);
+    if (scan.customer) $("#field-customer").value = scan.customer;
+    if (scan.address) $("#field-address").value = scan.address;
+    if (scan.price) $("#field-price").value = scan.price;
+    $("#ocr-notice").textContent = scan.message;
+    $("#ocr-notice").classList.remove("hidden");
+    $("#ocr-text").textContent = scan.text;
+    $("#ocr-text-details").classList.toggle("hidden", !scan.text);
+    updateDuplicateWarning();
+    showToast("Ticket read again. Review all fields and correct anything needed.");
+  } catch (error) {
+    console.error("Could not reread saved ticket photo.", error);
+    showToast(error.message || "Could not reread the saved ticket photo.");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Re-read ticket";
+  }
+}
+
 function setReportMode(mode) {
   reportMode = mode;
   $("#minimal-tab").classList.toggle("selected", mode === "minimal");
@@ -1029,6 +1059,7 @@ $("#save-pending").addEventListener("click", () => saveJob("needs-correction"));
 $("#close-job-dialog").addEventListener("click", closeJobEditor);
 $("#delete-job").addEventListener("click", deleteJob);
 $("#replace-photo").addEventListener("click", replacePhoto);
+$("#rescan-ticket").addEventListener("click", rescanTicket);
 $("#field-date").addEventListener("change", () => {
   $("#field-date").setCustomValidity("");
   updateDateAssignment();
