@@ -158,7 +158,6 @@ function render() {
   const confirmedIncome = verified.reduce((total, job) => total + Number(job.price || 0), 0);
   const projectedIncome = jobs.reduce((total, job) => total + Number(job.price || 0), 0);
   $("#set-number").textContent = `#${String(period.setNumber).padStart(3, "0")}`;
-  $("#period-label").textContent = periodLabel(period.start, period.end);
   $("#income-total").textContent = money(projectedIncome);
   $("#confirmed-commission").textContent = money(confirmedIncome * .15);
   $("#projected-commission").textContent = money(projectedIncome * .15);
@@ -483,55 +482,185 @@ async function getTesseractWorker() {
   return tesseractWorkerPromise;
 }
 
+async function prepareTicketImage(blob) {
+  if (!("createImageBitmap" in window)) return blob;
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const scale = Math.min(1, 2600 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+    const image = context.getImageData(0, 0, canvas.width, canvas.height);
+    const histogram = new Uint32Array(256);
+    for (let i = 0; i < image.data.length; i += 4) {
+      const gray = Math.round(image.data[i] * .299 + image.data[i + 1] * .587 + image.data[i + 2] * .114);
+      image.data[i] = gray;
+      image.data[i + 1] = gray;
+      image.data[i + 2] = gray;
+      histogram[gray]++;
+    }
+
+    const pixelCount = canvas.width * canvas.height;
+    const percentile = (fraction) => {
+      const target = pixelCount * fraction;
+      let sum = 0;
+      for (let value = 0; value < histogram.length; value++) {
+        sum += histogram[value];
+        if (sum >= target) return value;
+      }
+      return 255;
+    };
+    const low = percentile(.02);
+    const high = Math.max(low + 1, percentile(.98));
+    const range = high - low;
+    for (let i = 0; i < image.data.length; i += 4) {
+      const normalized = Math.max(0, Math.min(255, ((image.data[i] - low) * 255) / range));
+      image.data[i] = normalized;
+      image.data[i + 1] = normalized;
+      image.data[i + 2] = normalized;
+    }
+    context.putImageData(image, 0, 0);
+    return await new Promise((resolve) => canvas.toBlob((result) => resolve(result || blob), "image/jpeg", .94));
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+function parseTicketDate(value) {
+  let year;
+  let month;
+  let day;
+  let match = value.match(/\b(0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])[/-](20\d{2}|\d{2})\b/);
+  if (match) {
+    [, month, day, year] = match;
+  } else {
+    match = value.match(/\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b/);
+    if (match) [, year, month, day] = match;
+  }
+  if (!match) {
+    const monthMatch = value.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(20\d{2})\b/i);
+    if (monthMatch) {
+      const monthIndex = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].indexOf(monthMatch[1].slice(0, 3).toLowerCase());
+      year = monthMatch[3];
+      month = String(monthIndex + 1);
+      day = monthMatch[2];
+    }
+  }
+  if (!year) return null;
+  const numericYear = Number(year.length === 2 ? `20${year}` : year);
+  const numericMonth = Number(month);
+  const numericDay = Number(day);
+  const date = new Date(numericYear, numericMonth - 1, numericDay, 12);
+  if (date.getFullYear() !== numericYear || date.getMonth() !== numericMonth - 1 || date.getDate() !== numericDay) return null;
+  return localDateString(date);
+}
+
+function amountFromLine(line, allowBareNumber = false) {
+  const matches = line.match(/(?:\$\s*|USD\s*)\d[\d,]*(?:\.\d{1,2})?/gi);
+  const raw = matches?.at(-1) || (allowBareNumber ? line.match(/\d[\d,]*(?:\.\d{1,2})?/)?.[0] : null);
+  if (!raw) return "";
+  const amount = Number(raw.replace(/[^\d.]/g, ""));
+  return Number.isFinite(amount) ? amount.toFixed(2) : "";
+}
+
 function extractTicketFields(text) {
   const result = { customer: "", address: "", price: "", completionDate: "", text };
-  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const priceCandidates = text.match(/(?:\$|USD)\s*[\d,]+(?:\.\d{2})?/gi) || [];
-  if (priceCandidates.length) result.price = priceCandidates.at(-1).replace(/[^\d.]/g, "");
-  const dateMatch = text.match(/\b(0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])[/-](20\d{2}|\d{2})\b/);
-  if (dateMatch) {
-    const year = dateMatch[3].length === 2 ? `20${dateMatch[3]}` : dateMatch[3];
-    const candidate = new Date(Number(year), Number(dateMatch[1]) - 1, Number(dateMatch[2]), 12);
-    if (!Number.isNaN(candidate.getTime())) result.completionDate = localDateString(candidate);
+  const lines = text.split(/\r?\n/).map((line) => line.replace(/[|]/g, "I").trim()).filter(Boolean);
+  const customerLabel = /^(?:customer(?:\s+name)?|client|establishment|business\s+name|account)\s*[:#-]?\s*(.*)$/i;
+  const addressLabel = /^(?:(?:service|job|work)\s+)?(?:address|location)\s*[:#-]?\s*(.*)$/i;
+  const genericHeading = /^(?:job\s*ticket|work\s*order|service\s*ticket|invoice|receipt|customer|address|date|description|technician|phone|fax)$/i;
+  const streetAddress = /\b\d{1,6}\s+[\w.'#-]+(?:\s+[\w.'#-]+){0,5}\s+(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|highway|hwy|way|court|ct|circle|cir|parkway|pkwy|place|pl|terrace|ter)\b/i;
+
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(customerLabel);
+    if (!match) continue;
+    result.customer = match[1].trim() || lines[i + 1]?.trim() || "";
+    break;
   }
-  const textLines = lines.filter((line) => !/^\$?\s?\d/.test(line));
-  if (textLines.length) result.customer = textLines[0].slice(0, 80);
+  if (!result.customer) {
+    result.customer = lines.find((line) =>
+      !genericHeading.test(line) &&
+      !/^\$?\s*[\d,.]+/.test(line) &&
+      !streetAddress.test(line) &&
+      !parseTicketDate(line) &&
+      !/\b(?:subtotal|total|tax|phone|fax|date|invoice|ticket|technician)\b/i.test(line)
+    )?.slice(0, 80) || "";
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(addressLabel);
+    if (!match) continue;
+    result.address = match[1].trim() || lines[i + 1]?.trim() || "";
+    if (result.address && !streetAddress.test(result.address) && lines[i + 2] && /\b\d{5}(?:-\d{4})?\b/.test(lines[i + 2])) {
+      result.address = `${result.address}, ${lines[i + 2]}`;
+    }
+    break;
+  }
+  if (!result.address) {
+    const addressLine = lines.findIndex((line) => streetAddress.test(line));
+    if (addressLine >= 0) {
+      result.address = lines[addressLine];
+      if (lines[addressLine + 1] && /\b\d{5}(?:-\d{4})?\b/.test(lines[addressLine + 1])) {
+        result.address += `, ${lines[addressLine + 1]}`;
+      }
+    }
+  }
+
+  const preferredPriceLine = /(?:pre[\s-]?tax|sub[\s-]?total|job\s*price|price\s*(?:before\s*tax)?|amount)/i;
+  const labeledPrice = lines.findIndex((line) => preferredPriceLine.test(line) && !/\b(?:tax\s+rate|tax\s+id)\b/i.test(line));
+  if (labeledPrice >= 0) {
+    const labelText = lines[labeledPrice].replace(preferredPriceLine, "");
+    result.price = amountFromLine(labelText, true) ||
+      amountFromLine(lines[labeledPrice + 1] || "", true);
+  }
+  if (!result.price) {
+    const currencyPrices = lines
+      .filter((line) => !/\b(?:tax|balance\s+due|amount\s+due)\b/i.test(line))
+      .map((line) => amountFromLine(line))
+      .filter(Boolean);
+    result.price = currencyPrices.at(-1) || "";
+  }
+
+  const dateCandidates = lines
+    .map((line) => ({ line, date: parseTicketDate(line) }))
+    .filter((candidate) => candidate.date && !/\b(?:scheduled|appointment|estimate|printed|invoice\s+date)\b/i.test(candidate.line));
+  const completionDate = dateCandidates.find((candidate) => /\b(?:completed|completion|service\s+date|date\s+of\s+service|performed)\b/i.test(candidate.line));
+  if (completionDate) result.completionDate = completionDate.date;
+  else if (dateCandidates.length === 1) result.completionDate = dateCandidates[0].date;
   return result;
 }
 
 async function recognizeTicket(blob) {
-  let recognizedText = "";
-  if ("TextDetector" in window) {
-    try {
-      const bitmap = await createImageBitmap(blob);
-      const blocks = await new TextDetector().detect(bitmap);
-      bitmap.close?.();
-      recognizedText = blocks.map((block) => block.rawValue?.trim()).filter(Boolean).join("\n");
-    } catch (error) {
-      console.warn("Native text detection failed; trying the on-device OCR engine.", error);
+  $("#camera-message").textContent = "Preparing ticket image for on-device reading.";
+  try {
+    const worker = await getTesseractWorker();
+    const preparedImage = await prepareTicketImage(blob);
+    const firstPass = await worker.recognize(preparedImage);
+    let best = firstPass.data;
+    if (preparedImage !== blob && (best.confidence < 62 || best.text.trim().length < 20)) {
+      $("#camera-message").textContent = "Checking the original photo for clearer text.";
+      const originalPass = await worker.recognize(blob);
+      if (originalPass.data.confidence > best.confidence || originalPass.data.text.length > best.text.length * 1.5) {
+        best = originalPass.data;
+      }
     }
+    const result = extractTicketFields(best.text || "");
+    return {
+      ...result,
+      message: result.text.trim()
+        ? "Text read on this device. Review the recognized text and correct any fields before approving."
+        : "No text was confidently recognized. Review and enter the ticket details."
+    };
+  } catch (error) {
+    console.error("On-device OCR could not run.", error);
+    return {
+      customer: "", address: "", price: "", completionDate: "", text: "",
+      message: "Could not load the on-device text reader. Check your connection, then review and enter the ticket details."
+    };
   }
-  if (!recognizedText) {
-    $("#camera-message").textContent = "Loading the on-device text reader. The first scan may take a moment.";
-    try {
-      const worker = await getTesseractWorker();
-      const { data } = await worker.recognize(blob);
-      recognizedText = data.text || "";
-    } catch (error) {
-      console.error("On-device OCR could not run.", error);
-      return {
-        customer: "", address: "", price: "", completionDate: "", text: "",
-        message: "Could not load the on-device text reader. Check your connection, then review and enter the ticket details."
-      };
-    }
-  }
-  const result = extractTicketFields(recognizedText);
-  return {
-    ...result,
-    message: recognizedText.trim()
-      ? "Text read on this device. Check every value, especially handwritten dates and the pre-tax price."
-      : "No text was confidently recognized. Review and enter the ticket details."
-  };
 }
 
 function potentialDuplicates(values, skipId = null) {
@@ -582,6 +711,8 @@ async function openJobEditor(id = null, defaults = {}) {
   $("#duplicate-warning").classList.add("hidden");
   $("#photo-review").classList.add("hidden");
   $("#ocr-notice").classList.add("hidden");
+  $("#ocr-text-details").classList.add("hidden");
+  $("#ocr-text").textContent = "";
   $("#delete-job").classList.toggle("hidden", !existing);
   $("#job-eyebrow").textContent = existing ? (existing.status === "verified" ? "VERIFIED JOB" : "TICKET REVIEW") : "NEW JOB";
   $("#job-dialog-title").textContent = existing ? "Edit job" : defaults.photoId ? "Review ticket" : "Add job";
@@ -608,6 +739,11 @@ async function openJobEditor(id = null, defaults = {}) {
   if (defaults.ocrMessage) {
     $("#ocr-notice").textContent = defaults.ocrMessage;
     $("#ocr-notice").classList.remove("hidden");
+  }
+  const ocrText = existing?.ocrText || defaults.ocrText || "";
+  if (ocrText) {
+    $("#ocr-text").textContent = ocrText;
+    $("#ocr-text-details").classList.remove("hidden");
   }
   updateDateAssignment();
   updateDuplicateWarning();
@@ -638,6 +774,7 @@ async function useCapturedPhoto() {
       customer: scan.customer,
       address: scan.address,
       price: scan.price === "" ? 0 : Number(scan.price),
+      ocrText: scan.text,
       completionDate: scan.completionDate || defaultDate,
       status: "awaiting-review",
       photoId,
@@ -688,6 +825,7 @@ async function saveJob(status) {
     id: current?.id || uid(),
     number: current?.number || data.nextJobNumber,
     customer, address, price: Math.round((Number.isFinite(price) && price >= 0 ? price : 0) * 100) / 100, completionDate,
+    ocrText: current?.ocrText || "",
     status,
     photoId: current?.photoId || null,
     createdAt: current?.createdAt || new Date().toISOString(),

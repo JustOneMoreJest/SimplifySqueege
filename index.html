@@ -29,7 +29,6 @@
           <div>
             <p class="eyebrow">YOUR PAY PERIOD</p>
             <h1 id="summary-heading">Full Set <span id="set-number">—</span></h1>
-            <p class="muted" id="period-label">Loading dates…</p>
           </div>
           <div class="set-nav" aria-label="Browse pay periods">
             <button class="icon-button light" id="previous-set" aria-label="Previous pay period">‹</button>
@@ -146,6 +145,10 @@
           <button class="text-button" id="replace-photo" type="button">Replace photo</button>
         </div>
         <div id="ocr-notice" class="notice hidden"></div>
+        <details id="ocr-text-details" class="ocr-text-details hidden">
+          <summary>View text read from ticket</summary>
+          <pre id="ocr-text"></pre>
+        </details>
         <div class="form-grid">
           <label class="wide">Customer / establishment<input id="field-customer" autocomplete="organization" placeholder="e.g. Northside Market"></label>
           <label class="wide">Job address<input id="field-address" autocomplete="street-address" placeholder="Street address"></label>
