@@ -113,6 +113,36 @@ async function deletePhoto(id) {
   });
 }
 
+async function readAllPhotos() {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(PHOTO_STORE, "readonly");
+    const store = transaction.objectStore(PHOTO_STORE);
+    const keysRequest = store.getAllKeys();
+    const valuesRequest = store.getAll();
+    let keys;
+    let values;
+    keysRequest.onsuccess = () => { keys = keysRequest.result; };
+    valuesRequest.onsuccess = () => { values = valuesRequest.result; };
+    transaction.oncomplete = () => resolve(keys.map((key, index) => [key, values[index]]));
+    transaction.onerror = () => reject(transaction.error || new Error("Could not read ticket photos."));
+    transaction.onabort = () => reject(transaction.error || new Error("Reading ticket photos was interrupted."));
+  });
+}
+
+async function replaceAllPhotos(entries) {
+  const db = await openDatabase();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction(PHOTO_STORE, "readwrite");
+    const store = transaction.objectStore(PHOTO_STORE);
+    store.clear();
+    for (const [id, blob] of entries) store.put(blob, id);
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error("Could not replace saved ticket photos."));
+    transaction.onabort = () => reject(transaction.error || new Error("Replacing ticket photos was interrupted."));
+  });
+}
+
 function periodFor(offset = activeOffset) {
   const anchor = parseLocalDate(data.anchorDate);
   const today = new Date();
@@ -1151,6 +1181,149 @@ function exportCsv() {
   showToast("Verified jobs exported as CSV.");
 }
 
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value) {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    throw new Error("Invalid base64 data.");
+  }
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function isValidDateString(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = parseLocalDate(value);
+  return localDateString(date) === value;
+}
+
+function validateBackup(payload) {
+  if (!payload || payload.format !== "fieldnotes-backup" || payload.version !== 1) {
+    throw new Error("This is not a supported Fieldnotes backup file.");
+  }
+  const backupData = payload.data;
+  if (!backupData || !Array.isArray(backupData.jobs) || !isValidDateString(backupData.anchorDate) ||
+      !Number.isInteger(backupData.nextJobNumber) || backupData.nextJobNumber < 1 || !Array.isArray(payload.photos)) {
+    throw new Error("The backup file is missing required job or pay-period data.");
+  }
+
+  const photoIds = new Set();
+  const photos = payload.photos.map((photo) => {
+    if (!photo || typeof photo.id !== "string" || !photo.id || photoIds.has(photo.id) ||
+        typeof photo.type !== "string" || typeof photo.data !== "string") {
+      throw new Error("The backup contains an invalid ticket photo.");
+    }
+    photoIds.add(photo.id);
+    let bytes;
+    try {
+      bytes = base64ToBytes(photo.data);
+    } catch {
+      throw new Error("A ticket photo in the backup could not be decoded.");
+    }
+    return [photo.id, new Blob([bytes], { type: photo.type })];
+  });
+
+  const jobIds = new Set();
+  for (const job of backupData.jobs) {
+    if (!job || typeof job.id !== "string" || !job.id || jobIds.has(job.id) ||
+        !Number.isInteger(job.number) || job.number < 1 ||
+        typeof job.customer !== "string" || typeof job.address !== "string" ||
+        !["awaiting-review", "needs-correction", "verified"].includes(job.status) ||
+        !(job.price === null || job.price === "" || (typeof job.price === "number" && Number.isFinite(job.price) && job.price >= 0)) ||
+        !(job.completionDate === "" || isValidDateString(job.completionDate)) ||
+        !(job.photoId == null || typeof job.photoId === "string")) {
+      throw new Error("The backup contains an invalid job record.");
+    }
+    jobIds.add(job.id);
+    if (job.photoId && !photoIds.has(job.photoId)) {
+      throw new Error("A job in the backup refers to a missing ticket photo.");
+    }
+  }
+  return { data: backupData, photos };
+}
+
+async function exportBackup() {
+  const backupData = JSON.parse(JSON.stringify(data));
+  const photos = await readAllPhotos();
+  const photoData = await Promise.all(photos.map(async ([id, blob]) => ({
+    id,
+    type: blob.type || "application/octet-stream",
+    data: bytesToBase64(new Uint8Array(await blob.arrayBuffer()))
+  })));
+  const backup = {
+    format: "fieldnotes-backup",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    data: backupData,
+    photos: photoData
+  };
+  const file = new Blob([JSON.stringify(backup)], { type: "application/json" });
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `fieldnotes-backup-${localDateString(new Date())}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`Backup exported with ${backupData.jobs.length} jobs and ${photos.length} ticket photos.`);
+}
+
+async function importBackup(file) {
+  if (!file) return;
+  const parsed = JSON.parse(await file.text());
+  const backup = validateBackup(parsed);
+  if (!window.confirm(`Replace all current jobs and ticket photos with this backup? It contains ${backup.data.jobs.length} jobs and ${backup.photos.length} photos.`)) return;
+
+  const previousStorage = localStorage.getItem(STORAGE_KEY);
+  const previousPhotos = await readAllPhotos();
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(backup.data));
+  try {
+    await replaceAllPhotos(backup.photos);
+  } catch (error) {
+    try {
+      if (previousStorage === null) localStorage.removeItem(STORAGE_KEY);
+      else localStorage.setItem(STORAGE_KEY, previousStorage);
+    } catch (restoreError) {
+      console.error("Could not roll back job data after import failed.", restoreError);
+    }
+    throw error;
+  }
+  data = backup.data;
+  activeOffset = 0;
+  $("#settings-dialog").close();
+  render();
+  showToast("Backup restored. Your jobs and ticket photos are ready.");
+}
+
+async function resetAllAppData() {
+  if (!window.confirm("Permanently delete every saved job and ticket photo from this device? This cannot be undone. Export a backup first if you may need this data.")) return;
+  const previousPhotos = await readAllPhotos();
+  await replaceAllPhotos([]);
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch (error) {
+    try {
+      await replaceAllPhotos(previousPhotos);
+    } catch (restoreError) {
+      console.error("Could not restore ticket photos after reset failed.", restoreError);
+    }
+    throw error;
+  }
+  data = loadData();
+  activeOffset = 0;
+  referenceRate = 15;
+  $("#settings-dialog").close();
+  render();
+  showToast("All saved jobs and ticket photos were deleted.");
+}
+
 async function handlePhotoFile(file) {
   if (!file) return;
   if (!file.type.startsWith("image/")) {
@@ -1245,6 +1418,28 @@ $("#settings-form").addEventListener("submit", (event) => {
   $("#settings-dialog").close();
   render();
   showToast("Pay period dates updated.");
+});
+$("#export-backup").addEventListener("click", () => {
+  exportBackup().catch((error) => {
+    console.error("Could not export a full backup.", error);
+    showToast(error.message || "Could not export a backup.");
+  });
+});
+$("#import-backup").addEventListener("click", () => $("#backup-file").click());
+$("#backup-file").addEventListener("change", (event) => {
+  const input = event.currentTarget;
+  importBackup(input.files?.[0])
+    .catch((error) => {
+      console.error("Could not restore a full backup.", error);
+      showToast(error.message || "Could not import that backup.");
+    })
+    .finally(() => { input.value = ""; });
+});
+$("#reset-data").addEventListener("click", () => {
+  resetAllAppData().catch((error) => {
+    console.error("Could not reset all app data.", error);
+    showToast(error.message || "Could not reset app data.");
+  });
 });
 
 render();

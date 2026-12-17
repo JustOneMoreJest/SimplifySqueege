@@ -1,4 +1,4 @@
-const CACHE_NAME = "fieldnotes-shell-v18";
+const CACHE_NAME = "fieldnotes-shell-v19";
 const APP_SHELL = ["./", "./index.html", "./styles.css", "./app.js", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (event) => {

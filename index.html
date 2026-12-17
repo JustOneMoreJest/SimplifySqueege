@@ -175,6 +175,17 @@
         <p class="muted">Choose the first day of a known pay period. Every Full Set will run for 14 days from that date.</p>
         <label>Pay period anchor date<input id="anchor-date" type="date" required></label>
         <div class="form-actions"><span class="spacer"></span><button class="primary-button" type="submit">Save settings</button></div>
+        <section class="data-tools" aria-labelledby="data-tools-heading">
+          <p class="eyebrow" id="data-tools-heading">DATA & BACKUPS</p>
+          <p class="muted">Export a backup with your jobs and ticket photos, or restore one on this device.</p>
+          <div class="data-tool-actions">
+            <button id="export-backup" class="secondary-button" type="button">Export backup</button>
+            <button id="import-backup" class="secondary-button" type="button">Import backup</button>
+            <input id="backup-file" class="hidden" type="file" accept="application/json,.json">
+          </div>
+          <button id="reset-data" class="danger-button" type="button">Reset all app data</button>
+          <p class="muted data-reset-note">This permanently deletes all saved jobs and ticket photos from this device.</p>
+        </section>
       </form>
     </dialog>
 

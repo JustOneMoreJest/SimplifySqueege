@@ -20,4 +20,4 @@ Potential duplicates are flagged for review by matching customer/date or date/pr
 
 ## Data and privacy
 
-Records and photos remain in the browser's local storage for this origin. Clearing browser site data, uninstalling a browser, or switching devices can remove access to that data. Use the browser's own backup/export facilities before clearing site data. This version does not sync or back up records to a server.
+Records and photos remain in the browser's local storage for this origin. In Settings, **Export backup** downloads a JSON file containing all job records and ticket photos; **Import backup** validates and replaces the current app data with a backup. Keep the backup somewhere safe, since it contains private customer information and original ticket images. **Reset all app data** permanently removes all saved jobs and ticket photos from this device after confirmation. Clearing browser site data, uninstalling a browser, or switching devices can also remove access to local data. The app does not sync or upload backups to a server.
