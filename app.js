@@ -624,6 +624,7 @@ function extractTicketFields(text) {
   const addressLabel = /^(?:(?:service|job|work)\s+)?(?:address|location)\s*[:#-]?\s*(.*)$/i;
   const genericHeading = /^(?:job\s*ticket|work\s*order|service\s*ticket|invoice|receipt|customer|address|date|description|technician|phone|fax)$/i;
   const streetAddress = /\b\d{1,6}\s+[\w.'#-]+(?:\s+[\w.'#-]+){0,5}\s+(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|highway|hwy|way|court|ct|circle|cir|parkway|pkwy|place|pl|terrace|ter)\b/i;
+  const numberedAddress = /^\s*\d{1,6}\s+[a-z][\w.'#-]*(?:\s+[\w.'#-]+){0,6}(?:,.*)?$/i;
 
   for (let i = 0; i < lines.length; i++) {
     const match = lines[i].match(customerLabel);
@@ -644,14 +645,20 @@ function extractTicketFields(text) {
   for (let i = 0; i < lines.length; i++) {
     const match = lines[i].match(addressLabel);
     if (!match) continue;
-    result.address = match[1].trim() || lines[i + 1]?.trim() || "";
-    if (result.address && !streetAddress.test(result.address) && lines[i + 2] && /\b\d{5}(?:-\d{4})?\b/.test(lines[i + 2])) {
-      result.address = `${result.address}, ${lines[i + 2]}`;
+    const inlineAddress = match[1].trim();
+    const addressLine = inlineAddress ? i : i + 1;
+    result.address = inlineAddress || lines[i + 1]?.trim() || "";
+    const continuation = lines[addressLine + 1];
+    if (result.address && continuation && /\b\d{5}(?:-\d{4})?\b/.test(continuation) && !/\b\d{5}(?:-\d{4})?\b/.test(result.address)) {
+      result.address = `${result.address}, ${continuation}`;
     }
     break;
   }
   if (!result.address) {
-    const addressLine = lines.findIndex((line) => streetAddress.test(line));
+    const streetLine = lines.findIndex((line) => streetAddress.test(line));
+    const addressLine = streetLine >= 0
+      ? streetLine
+      : lines.findIndex((line) => numberedAddress.test(line) && !/^\d{3}[\s().-]*\d{3}/.test(line));
     if (addressLine >= 0) {
       result.address = lines[addressLine];
       if (lines[addressLine + 1] && /\b\d{5}(?:-\d{4})?\b/.test(lines[addressLine + 1])) {
@@ -660,14 +667,31 @@ function extractTicketFields(text) {
     }
   }
 
+  const normalizedPriceLines = lines.map((line) => line.replace(/\bsub[\s-]?t[o0]t[a@][l1i]\b/gi, "Subtotal"));
   const preferredPriceLine = /(?:pre[\s-]?tax|sub[\s-]?total|job\s*price|price\s*(?:before\s*tax)?|amount)/i;
-  const labeledPrice = lines.findIndex((line) => preferredPriceLine.test(line) && !/\b(?:tax\s+rate|tax\s+id)\b/i.test(line));
+  const labeledPrice = normalizedPriceLines.findIndex((line) => preferredPriceLine.test(line) && !/\b(?:tax\s+rate|tax\s+id)\b/i.test(line));
   if (labeledPrice >= 0) {
-    const line = lines[labeledPrice];
+    const line = normalizedPriceLines[labeledPrice];
     const labelMatch = line.match(preferredPriceLine);
     const labelText = line.slice((labelMatch?.index || 0) + (labelMatch?.[0].length || 0)).split(/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i)[0];
     result.price = amountFromLine(labelText, true) ||
       amountFromLine(lines[labeledPrice + 1] || "", true);
+    if (!result.price) {
+      for (let i = labeledPrice + 1; i < Math.min(lines.length, labeledPrice + 4); i++) {
+        if (/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i.test(lines[i])) break;
+        if (/^(?:\$\s*|USD\s*)?\d[\d,.]*$/.test(lines[i])) {
+          result.price = amountFromLine(lines[i], true);
+          if (result.price) break;
+        }
+      }
+    }
+  }
+  if (!result.price) {
+    const totalLine = lines.find((line) => /\btotal\b/i.test(line) && !/\bsubtotal\b/i.test(line));
+    const totalLabel = totalLine?.match(/\btotal\b/i);
+    if (totalLine && totalLabel) {
+      result.price = amountFromLine(totalLine.slice((totalLabel.index || 0) + totalLabel[0].length), true);
+    }
   }
   if (!result.price) {
     const currencyPrices = lines
