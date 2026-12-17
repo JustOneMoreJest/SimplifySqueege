@@ -1,0 +1,17 @@
+{
+  "name": "Fieldnotes — Job Tickets",
+  "short_name": "Fieldnotes",
+  "description": "A private, local-first job ticket organizer and commission tracker.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f4f4f0",
+  "theme_color": "#f4f4f0",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

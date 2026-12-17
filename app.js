@@ -1,0 +1,822 @@
+const DB_NAME = "fieldnotes-tickets";
+const DB_VERSION = 1;
+const PHOTO_STORE = "photos";
+const DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const RATE_OPTIONS = [15, 30, 70];
+const STORAGE_KEY = "fieldnotes-data-v1";
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => [...document.querySelectorAll(selector)];
+const money = (value) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(value || 0);
+const localDateString = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const parseLocalDate = (value) => {
+  const [year, month, day] = value.split("-").map(Number);
+  return new Date(year, month - 1, day, 12);
+};
+const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+let data = loadData();
+let activeOffset = 0;
+let reportMode = "minimal";
+let referenceRate = 15;
+let currentEditId = null;
+let stagedPhoto = null;
+let stagedPhotoUrl = null;
+let cameraStream = null;
+let replacementJobId = null;
+let toastTimer;
+let dbPromise;
+
+function loadData() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    const today = new Date();
+    const monday = new Date(today);
+    monday.setDate(today.getDate() - ((today.getDay() + 6) % 7));
+    monday.setHours(12, 0, 0, 0);
+    const anchor = new Date(2020, 0, 6, 12);
+    const periods = Math.floor((monday - anchor) / (14 * 86400000));
+    anchor.setDate(anchor.getDate() + periods * 14);
+    return {
+      jobs: Array.isArray(saved.jobs) ? saved.jobs : [],
+      anchorDate: saved.anchorDate || localDateString(anchor),
+      nextJobNumber: Number(saved.nextJobNumber) || 1
+    };
+  } catch (error) {
+    console.error("Could not read saved job data.", error);
+    return { jobs: [], anchorDate: localDateString(new Date()), nextJobNumber: 1 };
+  }
+}
+
+function saveData(nextData = data) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(nextData));
+    data = nextData;
+    return true;
+  } catch (error) {
+    console.error("Could not save job data.", error);
+    showToast("Could not save changes. Check device storage.");
+    return false;
+  }
+}
+
+function openDatabase() {
+  if (!("indexedDB" in window)) return Promise.reject(new Error("Local photo storage is unavailable in this browser."));
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(PHOTO_STORE)) request.result.createObjectStore(PHOTO_STORE);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error("Could not open photo storage."));
+    });
+  }
+  return dbPromise;
+}
+
+async function savePhoto(blob) {
+  const db = await openDatabase();
+  const id = uid();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction(PHOTO_STORE, "readwrite");
+    transaction.objectStore(PHOTO_STORE).put(blob, id);
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error("Could not save ticket photo."));
+    transaction.onabort = () => reject(transaction.error || new Error("Photo save was interrupted."));
+  });
+  return id;
+}
+
+async function getPhoto(id) {
+  if (!id) return null;
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(PHOTO_STORE).objectStore(PHOTO_STORE).get(id);
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => reject(request.error || new Error("Could not load ticket photo."));
+  });
+}
+
+async function deletePhoto(id) {
+  if (!id) return;
+  const db = await openDatabase();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction(PHOTO_STORE, "readwrite");
+    transaction.objectStore(PHOTO_STORE).delete(id);
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error("Could not remove ticket photo."));
+  });
+}
+
+function periodFor(offset = activeOffset) {
+  const anchor = parseLocalDate(data.anchorDate);
+  const today = new Date();
+  today.setHours(12, 0, 0, 0);
+  const currentIndex = Math.floor((today - anchor) / (14 * 86400000));
+  const start = new Date(anchor);
+  start.setDate(anchor.getDate() + (currentIndex + offset) * 14);
+  const end = new Date(start);
+  end.setDate(start.getDate() + 13);
+  const setNumber = currentIndex + offset + 1;
+  return { start, end, setNumber };
+}
+
+function currentJobs() {
+  const { start, end } = periodFor();
+  return data.jobs.filter((job) => {
+    if (!job.completionDate) return false;
+    const date = parseLocalDate(job.completionDate);
+    return date >= start && date <= end;
+  });
+}
+
+function jobWeekDay(job) {
+  const date = parseLocalDate(job.completionDate);
+  const start = periodFor().start;
+  const dayOffset = Math.round((date - start) / 86400000);
+  return { week: dayOffset < 7 ? 1 : 2, day: DAY_NAMES[(date.getDay() + 6) % 7] };
+}
+
+function periodLabel(start, end) {
+  const options = { month: "short", day: "numeric" };
+  const yearOptions = { month: "short", day: "numeric", year: "numeric" };
+  const sameYear = start.getFullYear() === end.getFullYear();
+  const from = start.toLocaleDateString(undefined, sameYear ? options : yearOptions);
+  const to = end.toLocaleDateString(undefined, yearOptions);
+  return `${from} — ${to}`;
+}
+
+function render() {
+  const period = periodFor();
+  const jobs = currentJobs();
+  const verified = jobs.filter((job) => job.status === "verified");
+  const pending = jobs.filter((job) => job.status !== "verified");
+  const confirmedIncome = verified.reduce((total, job) => total + Number(job.price || 0), 0);
+  const projectedIncome = jobs.reduce((total, job) => total + Number(job.price || 0), 0);
+  $("#set-number").textContent = `#${String(period.setNumber).padStart(3, "0")}`;
+  $("#period-label").textContent = periodLabel(period.start, period.end);
+  $("#income-total").textContent = money(projectedIncome);
+  $("#confirmed-commission").textContent = money(confirmedIncome * .15);
+  $("#projected-commission").textContent = money(projectedIncome * .15);
+  $("#verified-count").textContent = verified.length;
+  $("#pending-count").textContent = pending.length;
+  $("#reference-amount").textContent = money(projectedIncome * referenceRate / 100);
+  $$(".segmented button").forEach((button) => button.classList.toggle("selected", Number(button.dataset.rate) === referenceRate));
+  renderReviews(pending);
+  renderDays(jobs);
+  renderReport(jobs);
+}
+
+function renderReviews(jobs) {
+  const section = $("#review-section");
+  section.classList.toggle("hidden", jobs.length === 0);
+  $("#review-pill").textContent = jobs.length;
+  $("#review-list").replaceChildren(...jobs.map((job) => {
+    const card = document.createElement("article");
+    card.className = "review-card";
+    const thumbnail = document.createElement(job.photoId ? "img" : "div");
+    thumbnail.className = `review-thumb${job.photoId ? "" : " empty"}`;
+    if (job.photoId) {
+      thumbnail.alt = "";
+      getPhoto(job.photoId).then((blob) => {
+        if (blob && thumbnail.isConnected) thumbnail.src = URL.createObjectURL(blob);
+      }).catch((error) => console.error(error));
+    } else thumbnail.textContent = "▧";
+    const meta = document.createElement("div");
+    meta.className = "review-meta";
+    const title = document.createElement("strong");
+    title.textContent = job.customer || "New ticket";
+    const line = document.createElement("span");
+    line.textContent = `${job.status === "needs-correction" ? "Needs correction" : "Awaiting review"} · ${job.completionDate || "Date needed"}`;
+    meta.append(title, line);
+    const badge = document.createElement("span");
+    badge.className = "review-badge";
+    badge.textContent = money(job.price);
+    const edit = document.createElement("button");
+    edit.className = "review-edit";
+    edit.textContent = "Review";
+    edit.addEventListener("click", () => openJobEditor(job.id));
+    card.append(thumbnail, meta, badge, edit);
+    return card;
+  }));
+}
+
+function renderDays(jobs) {
+  const previous = new Map($$(".day-card").map((card) => [card.dataset.key, card.querySelector(".day-summary")?.getAttribute("aria-expanded") === "true"]));
+  for (const week of [1, 2]) {
+    let weekTotal = 0;
+    const target = $(`#week-${week === 1 ? "one" : "two"}-days`);
+    const dayCards = DAY_NAMES.map((day) => {
+      const dayJobs = jobs.filter((job) => {
+        const assignment = jobWeekDay(job);
+        return assignment.week === week && assignment.day === day;
+      });
+      weekTotal += dayJobs.reduce((sum, job) => sum + Number(job.price || 0), 0);
+      const key = `${week}-${day}`;
+      const card = document.createElement("article");
+      card.className = "day-card";
+      card.dataset.key = key;
+      const summary = document.createElement("button");
+      summary.className = "day-summary";
+      summary.type = "button";
+      const isExpanded = previous.has(key) ? previous.get(key) : dayJobs.length > 0;
+      summary.setAttribute("aria-expanded", String(isExpanded));
+      const chevron = document.createElement("span");
+      chevron.className = "day-chevron";
+      chevron.textContent = "›";
+      const name = document.createElement("span");
+      name.className = "day-name";
+      name.textContent = day;
+      const count = document.createElement("span");
+      count.className = "day-count";
+      count.textContent = `${dayJobs.length} ${dayJobs.length === 1 ? "job" : "jobs"}`;
+      const total = document.createElement("span");
+      total.className = "day-total";
+      total.textContent = money(dayJobs.reduce((sum, job) => sum + Number(job.price || 0), 0));
+      summary.append(chevron, name, count, total);
+      const content = document.createElement("div");
+      content.className = "day-content";
+      content.hidden = !isExpanded;
+      if (!dayJobs.length) {
+        const empty = document.createElement("div");
+        empty.className = "day-empty";
+        empty.textContent = "No jobs recorded";
+        content.append(empty);
+      } else {
+        for (const job of dayJobs) content.append(makeJobRow(job));
+      }
+      summary.addEventListener("click", () => {
+        const expanded = summary.getAttribute("aria-expanded") !== "true";
+        summary.setAttribute("aria-expanded", String(expanded));
+        content.hidden = !expanded;
+        $("#collapse-days").textContent = $$(".day-summary[aria-expanded='true']").length ? "Collapse days" : "Expand days";
+      });
+      card.append(summary, content);
+      return card;
+    });
+    target.replaceChildren(...dayCards);
+    $(`#week-${week === 1 ? "one" : "two"}-total`).textContent = money(weekTotal);
+  }
+  $("#collapse-days").textContent = $$(".day-summary[aria-expanded='true']").length ? "Collapse days" : "Expand days";
+}
+
+function makeJobRow(job) {
+  const row = document.createElement("div");
+  row.className = "job-row";
+  const dot = document.createElement("i");
+  dot.className = `job-status ${job.status === "verified" ? "verified" : "pending"}`;
+  const main = document.createElement("div");
+  main.className = "job-row-main";
+  const name = document.createElement("strong");
+  name.textContent = job.customer || "Unnamed customer";
+  const address = document.createElement("span");
+  address.textContent = job.address || (job.status === "verified" ? "Verified" : "Needs review");
+  main.append(name, address);
+  const price = document.createElement("span");
+  price.className = "job-row-price";
+  price.textContent = money(job.price);
+  const edit = document.createElement("button");
+  edit.className = "job-edit";
+  edit.type = "button";
+  edit.setAttribute("aria-label", `Edit ${job.customer || "job"}`);
+  edit.textContent = "↗";
+  edit.addEventListener("click", () => openJobEditor(job.id));
+  row.append(dot, main, price, edit);
+  return row;
+}
+
+function renderReport(jobs) {
+  const verified = jobs.filter((job) => job.status === "verified");
+  const total = verified.reduce((sum, job) => sum + Number(job.price || 0), 0);
+  const content = $("#report-content");
+  const period = periodFor();
+  content.replaceChildren();
+  const title = document.createElement("div");
+  title.className = "report-title";
+  title.textContent = `BIWEEKLY PAY REPORT ${String(period.setNumber).padStart(3, "0")} · ${periodLabel(period.start, period.end)}`;
+  content.append(title);
+  if (!verified.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty-report";
+    empty.textContent = "Verified jobs will appear here. Tickets awaiting review are excluded from pay reports.";
+    content.append(empty);
+  }
+  for (const week of [1, 2]) {
+    const weekJobs = verified.filter((job) => jobWeekDay(job).week === week);
+    const weekTotal = weekJobs.reduce((sum, job) => sum + Number(job.price || 0), 0);
+    const section = document.createElement("section");
+    section.className = "report-week";
+    const heading = document.createElement("div");
+    heading.className = "report-week-title";
+    heading.innerHTML = `<span>WEEK ${week}</span><span>${money(weekTotal)}</span>`;
+    section.append(heading);
+    for (const day of DAY_NAMES) {
+      const dayJobs = weekJobs.filter((job) => jobWeekDay(job).day === day);
+      if (!dayJobs.length) continue;
+      const daySection = document.createElement("div");
+      daySection.className = "report-day";
+      const dayHeading = document.createElement("div");
+      dayHeading.className = "report-day-title";
+      dayHeading.textContent = day.toUpperCase();
+      daySection.append(dayHeading);
+      if (reportMode === "minimal") {
+        for (const job of dayJobs) {
+          const line = document.createElement("div");
+          line.className = "report-line";
+          line.innerHTML = `<span></span><span></span>`;
+          line.children[0].textContent = job.customer || "Unnamed customer";
+          line.children[1].textContent = money(job.price);
+          daySection.append(line);
+        }
+        const subtotal = document.createElement("div");
+        subtotal.className = "report-subtotal";
+        subtotal.innerHTML = `<span>Daily total</span><span>${money(dayJobs.reduce((sum, job) => sum + Number(job.price || 0), 0))}</span>`;
+        daySection.append(subtotal);
+      } else {
+        dayJobs.forEach((job) => {
+          const block = document.createElement("div");
+          block.className = "detailed-job";
+          const number = document.createElement("strong");
+          number.textContent = `JOB #${String(job.number).padStart(3, "0")} · ${job.customer || "Unnamed customer"}`;
+          const details = document.createElement("span");
+          details.textContent = `Address: ${job.address || "Not recorded"} · Completed: ${parseLocalDate(job.completionDate).toLocaleDateString()} · Job price: ${money(job.price)} · Status: Verified`;
+          block.append(number, details);
+          daySection.append(block);
+        });
+        const subtotal = document.createElement("div");
+        subtotal.className = "report-subtotal";
+        subtotal.innerHTML = `<span>Daily total</span><span>${money(dayJobs.reduce((sum, job) => sum + Number(job.price || 0), 0))}</span>`;
+        daySection.append(subtotal);
+      }
+      section.append(daySection);
+    }
+    content.append(section);
+  }
+  const grand = document.createElement("div");
+  grand.className = "report-grand-total";
+  grand.innerHTML = `<span>FULL SET TOTAL</span><span>${money(total)}</span>`;
+  const commission = document.createElement("div");
+  commission.className = "report-commission";
+  commission.innerHTML = `<span>MY COMMISSION · 15%</span><span>${money(total * .15)}</span>`;
+  content.append(grand, commission);
+}
+
+function showToast(message) {
+  const toast = $("#toast");
+  toast.textContent = message;
+  toast.classList.add("visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("visible"), 3000);
+}
+
+async function stopCamera() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((track) => track.stop());
+    cameraStream = null;
+  }
+  $("#camera-video").srcObject = null;
+}
+
+async function openCamera() {
+  clearStagedPhoto();
+  $("#camera-placeholder").classList.remove("hidden");
+  $("#camera-video").classList.remove("hidden");
+  $("#captured-preview").classList.add("hidden");
+  $("#take-photo").classList.remove("hidden");
+  $("#use-photo").classList.add("hidden");
+  $("#retake-photo").classList.add("hidden");
+  $("#photo-file").value = "";
+  $("#camera-message").textContent = "The photo is stored privately in this app, not your camera roll.";
+  $("#camera-dialog").showModal();
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $("#camera-message").textContent = "Live camera access is unavailable here. Choose a photo instead.";
+    return;
+  }
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+    $("#camera-video").srcObject = cameraStream;
+    $("#camera-placeholder").classList.add("hidden");
+  } catch (error) {
+    console.warn("Camera access unavailable.", error);
+    $("#camera-message").textContent = "Camera permission is unavailable. You can choose an existing ticket photo.";
+  }
+}
+
+function clearStagedPhoto() {
+  if (stagedPhotoUrl) URL.revokeObjectURL(stagedPhotoUrl);
+  stagedPhotoUrl = null;
+  stagedPhoto = null;
+}
+
+function setStagedPhoto(blob) {
+  clearStagedPhoto();
+  stagedPhoto = blob;
+  stagedPhotoUrl = URL.createObjectURL(blob);
+  $("#captured-preview").src = stagedPhotoUrl;
+  $("#captured-preview").classList.remove("hidden");
+  $("#camera-video").classList.add("hidden");
+  $("#camera-placeholder").classList.add("hidden");
+  $("#take-photo").classList.add("hidden");
+  $("#use-photo").classList.remove("hidden");
+  $("#retake-photo").classList.remove("hidden");
+}
+
+function capturePhoto() {
+  const video = $("#camera-video");
+  if (!cameraStream || !video.videoWidth) {
+    showToast("Camera is not ready. Choose a photo instead.");
+    return;
+  }
+  const canvas = $("#camera-canvas");
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext("2d").drawImage(video, 0, 0);
+  canvas.toBlob((blob) => {
+    if (blob) setStagedPhoto(blob);
+    else showToast("Could not capture photo. Please try again.");
+  }, "image/jpeg", .9);
+}
+
+async function recognizeTicket(blob) {
+  const result = { customer: "", address: "", price: "", completionDate: "", text: "" };
+  if (!("TextDetector" in window)) return { ...result, message: "Automatic text recognition isn’t available in this browser. Check each field and enter the actual completion date." };
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const detector = new TextDetector();
+    const blocks = await detector.detect(bitmap);
+    bitmap.close?.();
+    const lines = blocks.map((block) => block.rawValue?.trim()).filter(Boolean);
+    result.text = lines.join("\n");
+    const priceCandidates = result.text.match(/(?:\$|USD\s*)\s?\d{1,6}(?:[.,]\d{2})?/gi) || [];
+    if (priceCandidates.length) result.price = priceCandidates.at(-1).replace(/[^\d.]/g, "");
+    const dateMatch = result.text.match(/\b(0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])[/-](20\d{2}|\d{2})\b/);
+    if (dateMatch) {
+      const year = dateMatch[3].length === 2 ? `20${dateMatch[3]}` : dateMatch[3];
+      const candidate = new Date(Number(year), Number(dateMatch[1]) - 1, Number(dateMatch[2]), 12);
+      if (!Number.isNaN(candidate.getTime())) result.completionDate = localDateString(candidate);
+    }
+    const textLines = lines.filter((line) => !/^\$?\s?\d/.test(line));
+    if (textLines.length) result.customer = textLines[0].slice(0, 80);
+    return { ...result, message: lines.length ? "Text detected. Review all values carefully; handwritten dates and prices may be inaccurate." : "No text was confidently recognized. Review and enter the ticket details." };
+  } catch (error) {
+    console.warn("On-device text recognition failed.", error);
+    return { ...result, message: "Text recognition could not read this photo. Review and enter the ticket details." };
+  }
+}
+
+function potentialDuplicates(values, skipId = null) {
+  const customer = values.customer.trim().toLowerCase();
+  const date = values.completionDate;
+  const price = Number(values.price);
+  if (!customer || !date) return [];
+  return data.jobs.filter((job) => {
+    if (job.id === skipId) return false;
+    const sameCustomer = job.customer?.trim().toLowerCase() === customer;
+    const sameDate = job.completionDate === date;
+    const samePrice = Number(job.price) === price;
+    return (sameCustomer && sameDate) || (sameDate && samePrice && price > 0);
+  });
+}
+
+function updateDateAssignment() {
+  const date = $("#field-date").value;
+  if (!date) {
+    $("#date-assignment").textContent = "Select the date the work was actually completed.";
+    return;
+  }
+  const selected = parseLocalDate(date);
+  const { start, end } = periodFor();
+  if (selected < start || selected > end) {
+    const offset = Math.floor((selected - start) / (14 * 86400000));
+    const target = periodFor(offset);
+    const dayIndex = Math.floor((selected - target.start) / 86400000);
+    $("#date-assignment").textContent = `Week ${dayIndex < 7 ? "1" : "2"} · ${DAY_NAMES[(selected.getDay() + 6) % 7]} · another Full Set (${periodLabel(target.start, target.end)})`;
+    return;
+  }
+  const index = Math.floor((selected - start) / 86400000);
+  $("#date-assignment").textContent = `Week ${index < 7 ? "1" : "2"} · ${DAY_NAMES[(selected.getDay() + 6) % 7]} · Actual completion date`;
+}
+
+function updateDuplicateWarning() {
+  const values = { customer: $("#field-customer").value, completionDate: $("#field-date").value, price: $("#field-price").value };
+  const matches = potentialDuplicates(values, currentEditId);
+  const warning = $("#duplicate-warning");
+  warning.classList.toggle("hidden", matches.length === 0);
+  warning.textContent = matches.length ? `Possible match: ${matches.map((job) => `${job.customer} · ${parseLocalDate(job.completionDate).toLocaleDateString()} · ${money(job.price)} (${job.status === "verified" ? "verified" : "awaiting review"})`).join("; ")}. Save only if this is a separate job.` : "";
+}
+
+async function openJobEditor(id = null, defaults = {}) {
+  currentEditId = id;
+  const existing = id ? data.jobs.find((job) => job.id === id) : null;
+  $("#job-form").reset();
+  $("#duplicate-warning").classList.add("hidden");
+  $("#photo-review").classList.add("hidden");
+  $("#ocr-notice").classList.add("hidden");
+  $("#delete-job").classList.toggle("hidden", !existing);
+  $("#job-eyebrow").textContent = existing ? (existing.status === "verified" ? "VERIFIED JOB" : "TICKET REVIEW") : "NEW JOB";
+  $("#job-dialog-title").textContent = existing ? "Edit job" : defaults.photoId ? "Review ticket" : "Add job";
+  $("#save-pending").classList.toggle("hidden", existing?.status === "verified");
+  $("#approve-job").textContent = existing?.status === "verified" ? "Save changes" : "Approve job";
+  const today = new Date();
+  const activePeriod = periodFor();
+  today.setHours(12, 0, 0, 0);
+  const defaultDate = today >= activePeriod.start && today <= activePeriod.end ? localDateString(today) : localDateString(activePeriod.start);
+  $("#field-customer").value = existing?.customer || defaults.customer || "";
+  $("#field-address").value = existing?.address || defaults.address || "";
+  $("#field-price").value = existing?.price ?? defaults.price ?? "";
+  $("#field-date").value = existing?.completionDate || defaults.completionDate || defaultDate;
+  if (existing?.photoId || defaults.photoId) {
+    const image = await getPhoto(existing?.photoId || defaults.photoId).catch((error) => {
+      console.error(error);
+      return null;
+    });
+    if (image) {
+      $("#job-photo").src = URL.createObjectURL(image);
+      $("#photo-review").classList.remove("hidden");
+    }
+  }
+  if (defaults.ocrMessage) {
+    $("#ocr-notice").textContent = defaults.ocrMessage;
+    $("#ocr-notice").classList.remove("hidden");
+  }
+  updateDateAssignment();
+  updateDuplicateWarning();
+  $("#job-dialog").showModal();
+}
+
+function closeJobEditor() {
+  $("#job-dialog").close();
+  currentEditId = null;
+}
+
+async function useCapturedPhoto() {
+  if (!stagedPhoto) return;
+  const button = $("#use-photo");
+  button.disabled = true;
+  button.textContent = "Reading…";
+  try {
+    const photoId = await savePhoto(stagedPhoto);
+    const photoBlob = stagedPhoto;
+    const scan = await recognizeTicket(photoBlob);
+    const activePeriod = periodFor();
+    const today = new Date();
+    today.setHours(12, 0, 0, 0);
+    const defaultDate = today >= activePeriod.start && today <= activePeriod.end ? localDateString(today) : localDateString(activePeriod.start);
+    const scannedJob = {
+      id: uid(),
+      number: data.nextJobNumber,
+      customer: scan.customer,
+      address: scan.address,
+      price: scan.price === "" ? 0 : Number(scan.price),
+      completionDate: scan.completionDate || defaultDate,
+      status: "awaiting-review",
+      photoId,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    const nextData = {
+      ...data,
+      jobs: [...data.jobs, scannedJob],
+      nextJobNumber: data.nextJobNumber + 1
+    };
+    if (!saveData(nextData)) {
+      await deletePhoto(photoId);
+      return;
+    }
+    render();
+    await stopCamera();
+    $("#camera-dialog").close();
+    clearStagedPhoto();
+    await openJobEditor(scannedJob.id, { ocrMessage: scan.message });
+  } catch (error) {
+    console.error(error);
+    showToast(error.message || "Could not save the photo.");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Use photo";
+  }
+}
+
+async function saveJob(status) {
+  const customer = $("#field-customer").value.trim();
+  const address = $("#field-address").value.trim();
+  const price = Number($("#field-price").value);
+  const completionDate = $("#field-date").value;
+  $("#field-date").setCustomValidity(completionDate ? "" : "Select the date the job was actually completed.");
+  $("#field-customer").setCustomValidity(status === "verified" && !customer ? "Add the customer before approving this job." : "");
+  $("#field-price").setCustomValidity(status === "verified" && ($("#field-price").value === "" || !Number.isFinite(price) || price < 0) ? "Enter the pre-tax job price before approving this job." : "");
+  if (!$("#job-form").reportValidity()) {
+    return;
+  }
+  const duplicates = potentialDuplicates({ customer, completionDate, price }, currentEditId);
+  if (duplicates.length) {
+    const confirmed = window.confirm("A similar ticket already exists. Save this as a separate job anyway?");
+    if (!confirmed) return;
+  }
+  const current = currentEditId ? data.jobs.find((job) => job.id === currentEditId) : null;
+  const job = {
+    id: current?.id || uid(),
+    number: current?.number || data.nextJobNumber,
+    customer, address, price: Math.round((Number.isFinite(price) && price >= 0 ? price : 0) * 100) / 100, completionDate,
+    status,
+    photoId: current?.photoId || null,
+    createdAt: current?.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+  const nextData = {
+    ...data,
+    jobs: current ? data.jobs.map((item) => item.id === current.id ? job : item) : [...data.jobs, job],
+    nextJobNumber: data.nextJobNumber + (current ? 0 : 1)
+  };
+  if (!saveData(nextData)) return;
+  const activeStart = periodFor().start;
+  activeOffset = Math.floor((parseLocalDate(completionDate) - activeStart) / (14 * 86400000));
+  closeJobEditor();
+  render();
+  showToast(status === "verified" ? "Job approved and added to your Full Set." : "Job saved for review.");
+}
+
+async function replacePhoto() {
+  replacementJobId = currentEditId;
+  $("#job-dialog").close();
+  await openCamera();
+  $("#camera-message").textContent = "Take a replacement photo. It will stay private on this device.";
+  $("#use-photo").onclick = useReplacementPhoto;
+}
+
+async function useReplacementPhoto() {
+  const job = data.jobs.find((item) => item.id === replacementJobId);
+  if (!job || !stagedPhoto) return;
+  try {
+    const newPhotoId = await savePhoto(stagedPhoto);
+    const oldPhotoId = job.photoId;
+    const updatedJob = { ...job, photoId: newPhotoId, updatedAt: new Date().toISOString() };
+    const nextData = { ...data, jobs: data.jobs.map((item) => item.id === job.id ? updatedJob : item) };
+    if (!saveData(nextData)) {
+      await deletePhoto(newPhotoId);
+      return;
+    }
+    if (oldPhotoId) {
+      try {
+        await deletePhoto(oldPhotoId);
+      } catch (error) {
+        console.error(error);
+        showToast("Photo replaced, but the previous photo could not be removed.");
+      }
+    }
+    await stopCamera();
+    replacementJobId = null;
+    $("#camera-dialog").close();
+    clearStagedPhoto();
+    $("#use-photo").onclick = useCapturedPhoto;
+    await openJobEditor(job.id);
+    render();
+  } catch (error) {
+    console.error(error);
+    showToast(error.message || "Could not replace the photo.");
+  }
+}
+
+async function deleteJob() {
+  const job = data.jobs.find((item) => item.id === currentEditId);
+  if (!job || !window.confirm(`Delete ${job.customer || "this job"} and its ticket photo? This cannot be undone.`)) return;
+  const nextData = { ...data, jobs: data.jobs.filter((item) => item.id !== job.id) };
+  if (!saveData(nextData)) return;
+  try {
+    await deletePhoto(job.photoId);
+  } catch (error) {
+    console.error(error);
+    showToast("Job deleted, but its photo could not be removed.");
+  }
+  closeJobEditor();
+  render();
+  showToast("Job deleted.");
+}
+
+function setReportMode(mode) {
+  reportMode = mode;
+  $("#minimal-tab").classList.toggle("selected", mode === "minimal");
+  $("#detailed-tab").classList.toggle("selected", mode === "detailed");
+  $("#minimal-tab").setAttribute("aria-selected", String(mode === "minimal"));
+  $("#detailed-tab").setAttribute("aria-selected", String(mode === "detailed"));
+  renderReport(currentJobs());
+}
+
+function exportCsv() {
+  const jobs = currentJobs().filter((job) => job.status === "verified");
+  const rows = [
+    ["Job number", "Customer", "Address", "Completion date", "Job price before tax", "Status", "Week", "Day"],
+    ...jobs.map((job) => {
+      const { week, day } = jobWeekDay(job);
+      return [String(job.number).padStart(3, "0"), job.customer, job.address, job.completionDate, Number(job.price).toFixed(2), "Verified", `Week ${week}`, day];
+    })
+  ];
+  const csv = rows.map((row) => row.map((field) => `"${String(field ?? "").replaceAll('"', '""')}"`).join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `full-set-${String(periodFor().setNumber).padStart(3, "0")}.csv`;
+  link.click();
+  URL.revokeObjectURL(url);
+  showToast("Verified jobs exported as CSV.");
+}
+
+async function handlePhotoFile(file) {
+  if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    showToast("Choose an image file.");
+    return;
+  }
+  setStagedPhoto(file);
+  if (replacementJobId) await useReplacementPhoto();
+  else await useCapturedPhoto();
+}
+
+$("#camera-button").addEventListener("click", openCamera);
+$("#floating-scan").addEventListener("click", openCamera);
+$("#manual-button").addEventListener("click", () => openJobEditor());
+$("#take-photo").addEventListener("click", capturePhoto);
+$("#use-photo").addEventListener("click", useCapturedPhoto);
+$("#retake-photo").addEventListener("click", () => {
+  clearStagedPhoto();
+  $("#captured-preview").classList.add("hidden");
+  $("#take-photo").classList.remove("hidden");
+  $("#use-photo").classList.add("hidden");
+  $("#retake-photo").classList.add("hidden");
+  if (cameraStream) $("#camera-video").classList.remove("hidden");
+  else $("#camera-placeholder").classList.remove("hidden");
+});
+$("#photo-file").addEventListener("change", (event) => handlePhotoFile(event.target.files?.[0]));
+$("#camera-dialog").addEventListener("close", () => {
+  stopCamera();
+  $("#use-photo").onclick = useCapturedPhoto;
+  if (replacementJobId) {
+    const jobId = replacementJobId;
+    replacementJobId = null;
+    openJobEditor(jobId);
+  }
+});
+$("#job-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveJob("verified");
+});
+$("#save-pending").addEventListener("click", () => saveJob("needs-correction"));
+$("#close-job-dialog").addEventListener("click", closeJobEditor);
+$("#delete-job").addEventListener("click", deleteJob);
+$("#replace-photo").addEventListener("click", replacePhoto);
+$("#field-date").addEventListener("change", () => {
+  $("#field-date").setCustomValidity("");
+  updateDateAssignment();
+  updateDuplicateWarning();
+});
+$("#field-customer").addEventListener("input", () => {
+  $("#field-customer").setCustomValidity("");
+  updateDuplicateWarning();
+});
+$("#field-price").addEventListener("input", () => {
+  $("#field-price").setCustomValidity("");
+  updateDuplicateWarning();
+});
+$("#previous-set").addEventListener("click", () => { activeOffset--; render(); });
+$("#next-set").addEventListener("click", () => {
+  if (activeOffset < 0) activeOffset++;
+  render();
+});
+$("#collapse-days").addEventListener("click", () => {
+  const shouldExpand = !$$(".day-summary[aria-expanded='true']").length;
+  $$(".day-summary").forEach((button) => {
+    button.setAttribute("aria-expanded", String(shouldExpand));
+    button.nextElementSibling.hidden = !shouldExpand;
+  });
+  $("#collapse-days").textContent = shouldExpand ? "Collapse days" : "Expand days";
+});
+$$(".segmented button").forEach((button) => button.addEventListener("click", () => {
+  referenceRate = Number(button.dataset.rate);
+  render();
+}));
+$("#minimal-tab").addEventListener("click", () => setReportMode("minimal"));
+$("#detailed-tab").addEventListener("click", () => setReportMode("detailed"));
+$("#print-report").addEventListener("click", () => window.print());
+$("#export-report").addEventListener("click", exportCsv);
+$("#settings-button").addEventListener("click", () => {
+  $("#anchor-date").value = data.anchorDate;
+  $("#settings-dialog").showModal();
+});
+$("#close-settings").addEventListener("click", () => $("#settings-dialog").close());
+$("#settings-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const anchorDate = $("#anchor-date").value;
+  if (!anchorDate) return;
+  const nextData = { ...data, anchorDate };
+  if (!saveData(nextData)) return;
+  activeOffset = 0;
+  $("#settings-dialog").close();
+  render();
+  showToast("Pay period dates updated.");
+});
+
+render();
+
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch((error) => console.error("Offline support could not be enabled.", error)));
+}

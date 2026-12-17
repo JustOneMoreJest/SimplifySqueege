@@ -1,0 +1,23 @@
+# Fieldnotes
+
+A mobile-first, local-first job ticket organizer. The app runs as a static PWA with no server account or third-party ticket upload. Job records are stored in browser local storage and original photos in IndexedDB.
+
+## Run locally
+
+Serve this directory over HTTPS (or `localhost`) so the browser can grant camera access. For example, with Python installed:
+
+```sh
+python3 -m http.server 8080
+```
+
+Open `http://localhost:8080`. Use the settings button to choose the first day of a known pay period; Full Sets then run in consecutive 14-day periods from that anchor.
+
+## Ticket scanning and review
+
+Use **Scan a ticket** to capture an image in the app, or select an existing photo. A scan is saved as a reviewable job immediately so closing the editor does not lose it. Photos are kept in app-managed IndexedDB storage and are not intentionally saved to the device camera roll. Browser on-device text recognition is used when the experimental `TextDetector` API exists. It is not available in all browsers, including many iPhone configurations, so every scan remains editable and requires the user to confirm the actual completion date and approve the job. No ticket images are sent to a remote OCR service.
+
+Potential duplicates are flagged for review by matching customer/date or date/price; the user decides whether the ticket is a separate job. Reports include verified jobs only and can be printed/saved as PDF or exported as CSV. The earnings summary distinguishes confirmed commission from projected commission, which includes jobs still awaiting review.
+
+## Data and privacy
+
+Records and photos remain in the browser's local storage for this origin. Clearing browser site data, uninstalling a browser, or switching devices can remove access to that data. Use the browser's own backup/export facilities before clearing site data. This version does not sync or back up records to a server.

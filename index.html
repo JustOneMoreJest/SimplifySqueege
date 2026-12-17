@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#f4f4f0">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="description" content="A private, local-first job ticket organizer and commission tracker.">
+    <title>Fieldnotes — Job tickets</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="#" aria-label="Fieldnotes home">
+        <span class="brand-mark">f.</span>
+        <span>fieldnotes</span>
+      </a>
+      <button class="icon-button" id="settings-button" aria-label="Pay period settings" title="Pay period settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8.6 8.6 0 0 1-1.5.9l-.3 1.8h-2.8l-.3-1.8a8.6 8.6 0 0 1-1.5-.9l-1.7.7-1.4-2.4 1.4-1.1a7.5 7.5 0 0 1 0-1.8l-1.4-1.1 1.4-2.4 1.7.7a8.6 8.6 0 0 1 1.5-.9l.3-1.8h2.8l.3 1.8a8.6 8.6 0 0 1 1.5.9l1.7-.7 1.4 2.4-1.4 1.1a7.5 7.5 0 0 1 0 1.7Z"/></svg>
+      </button>
+    </header>
+
+    <main>
+      <section class="summary-card" aria-labelledby="summary-heading">
+        <div class="summary-heading-row">
+          <div>
+            <p class="eyebrow">YOUR PAY PERIOD</p>
+            <h1 id="summary-heading">Full Set <span id="set-number">—</span></h1>
+            <p class="muted" id="period-label">Loading dates…</p>
+          </div>
+          <div class="set-nav" aria-label="Browse pay periods">
+            <button class="icon-button light" id="previous-set" aria-label="Previous pay period">‹</button>
+            <button class="icon-button light" id="next-set" aria-label="Next pay period">›</button>
+          </div>
+        </div>
+        <div class="summary-stats">
+          <div><span class="stat-label">Job income</span><strong id="income-total">$0.00</strong></div>
+          <div><span class="stat-label">Confirmed · 15%</span><strong id="confirmed-commission">$0.00</strong></div>
+          <div><span class="stat-label">Projected · 15%</span><strong id="projected-commission">$0.00</strong></div>
+        </div>
+        <div class="summary-footer">
+          <span><i class="status-dot green"></i><b id="verified-count">0</b> verified</span>
+          <span><i class="status-dot amber"></i><b id="pending-count">0</b> to review</span>
+        </div>
+        <div class="commission-reference">
+          <span class="stat-label">Commission reference</span>
+          <div class="segmented" role="group" aria-label="Commission reference percentage">
+            <button data-rate="15" class="selected">15%</button>
+            <button data-rate="30">30%</button>
+            <button data-rate="70">70%</button>
+          </div>
+          <strong id="reference-amount">$0.00</strong>
+        </div>
+      </section>
+
+      <section class="quick-actions" aria-label="Add a job ticket">
+        <button id="camera-button" class="primary-button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h3l1.4-2h7.2l1.4 2h3A1.5 1.5 0 0 1 21.5 9v9a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18V9A1.5 1.5 0 0 1 4 7.5Z"/><circle cx="12" cy="13" r="3.5"/></svg>
+          Scan a ticket
+        </button>
+        <button id="manual-button" class="secondary-button">＋ Add job manually</button>
+      </section>
+
+      <section id="review-section" class="review-section hidden" aria-labelledby="review-heading">
+        <div class="section-title-row">
+          <div>
+            <p class="eyebrow">NEEDS YOUR ATTENTION</p>
+            <h2 id="review-heading">Review tickets <span class="count-pill" id="review-pill">0</span></h2>
+          </div>
+        </div>
+        <div id="review-list" class="review-list"></div>
+      </section>
+
+      <section class="jobs-section" aria-labelledby="jobs-heading">
+        <div class="section-title-row">
+          <div>
+            <p class="eyebrow">COMPLETED WORK</p>
+            <h2 id="jobs-heading">Your Full Set</h2>
+          </div>
+          <button class="text-button" id="collapse-days">Collapse days</button>
+        </div>
+        <div class="week-heading"><span>01</span><h3>Week one</h3><span class="week-total" id="week-one-total">$0.00</span></div>
+        <div id="week-one-days" class="day-list"></div>
+        <div class="week-heading week-two"><span>02</span><h3>Week two</h3><span class="week-total" id="week-two-total">$0.00</span></div>
+        <div id="week-two-days" class="day-list"></div>
+      </section>
+
+      <section class="reports-section" aria-labelledby="reports-heading">
+        <div class="section-title-row">
+          <div><p class="eyebrow">READY WHEN YOU ARE</p><h2 id="reports-heading">Pay report</h2></div>
+          <div class="report-actions">
+            <button class="text-button" id="export-report">Export CSV</button>
+            <button class="text-button" id="print-report">Print / save PDF</button>
+          </div>
+        </div>
+        <div class="report-switch" role="tablist" aria-label="Report format">
+          <button id="minimal-tab" class="selected" role="tab" aria-selected="true">Quick view</button>
+          <button id="detailed-tab" role="tab" aria-selected="false">Detailed</button>
+        </div>
+        <div id="report-content" class="report-card"></div>
+      </section>
+      <p class="privacy-note"><span class="lock-icon">⌑</span> Your tickets and photos stay on this device.</p>
+    </main>
+
+    <button id="floating-scan" class="floating-button" aria-label="Scan a ticket">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h3l1.4-2h7.2l1.4 2h3A1.5 1.5 0 0 1 21.5 9v9a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18V9A1.5 1.5 0 0 1 4 7.5Z"/><circle cx="12" cy="13" r="3.5"/></svg>
+    </button>
+
+    <dialog id="camera-dialog" class="modal camera-modal">
+      <form method="dialog" class="modal-top">
+        <div><p class="eyebrow">NEW TICKET</p><h2>Capture ticket</h2></div>
+        <button class="icon-button" aria-label="Close camera">×</button>
+      </form>
+      <div class="camera-frame">
+        <video id="camera-video" autoplay playsinline muted></video>
+        <canvas id="camera-canvas" class="hidden"></canvas>
+        <img id="captured-preview" class="hidden" alt="Captured job ticket preview">
+        <div id="camera-placeholder" class="camera-placeholder">
+          <span class="camera-illustration">▧</span>
+          <p>Position the ticket within the frame</p>
+        </div>
+      </div>
+      <p class="camera-message muted" id="camera-message">The photo is stored privately in this app, not your camera roll.</p>
+      <div class="camera-actions">
+        <button id="retake-photo" class="secondary-button hidden" type="button">Retake</button>
+        <button id="take-photo" class="primary-button" type="button">Take photo</button>
+        <button id="use-photo" class="primary-button hidden" type="button">Use photo</button>
+      </div>
+      <label class="file-picker">Choose an existing photo<input type="file" id="photo-file" accept="image/*" capture="environment"></label>
+    </dialog>
+
+    <dialog id="job-dialog" class="modal job-modal">
+      <form id="job-form">
+        <div class="modal-top">
+          <div><p class="eyebrow" id="job-eyebrow">TICKET REVIEW</p><h2 id="job-dialog-title">Review job</h2></div>
+          <button class="icon-button" type="button" id="close-job-dialog" aria-label="Close">×</button>
+        </div>
+        <div id="photo-review" class="photo-review hidden">
+          <img id="job-photo" alt="Original job ticket">
+          <button class="text-button" id="replace-photo" type="button">Replace photo</button>
+        </div>
+        <div id="ocr-notice" class="notice hidden"></div>
+        <div class="form-grid">
+          <label class="wide">Customer / establishment<input id="field-customer" autocomplete="organization" placeholder="e.g. Northside Market"></label>
+          <label class="wide">Job address<input id="field-address" autocomplete="street-address" placeholder="Street address"></label>
+          <label>Job price <span class="hint">before tax</span><span class="money-input"><span>$</span><input id="field-price" inputmode="decimal" type="number" min="0" step="0.01" placeholder="0.00"></span></label>
+          <label>Completed on<input id="field-date" type="date" required></label>
+        </div>
+        <p id="date-assignment" class="date-assignment"></p>
+        <div id="duplicate-warning" class="duplicate-warning hidden"></div>
+        <div class="form-actions">
+          <button id="delete-job" class="danger-button hidden" type="button">Delete job</button>
+          <span class="spacer"></span>
+          <button id="save-pending" class="secondary-button" type="button">Needs correction</button>
+          <button id="approve-job" class="primary-button" type="submit">Approve job</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="settings-dialog" class="modal settings-modal">
+      <form id="settings-form">
+        <div class="modal-top"><div><p class="eyebrow">SET UP YOUR CALENDAR</p><h2>Pay period settings</h2></div><button class="icon-button" type="button" id="close-settings" aria-label="Close">×</button></div>
+        <p class="muted">Choose the first day of a known pay period. Every Full Set will run for 14 days from that date.</p>
+        <label>Pay period anchor date<input id="anchor-date" type="date" required></label>
+        <div class="form-actions"><span class="spacer"></span><button class="primary-button" type="submit">Save settings</button></div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="app.js"></script>
+  </body>
+</html>
