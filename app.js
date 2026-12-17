@@ -483,8 +483,12 @@ async function getTesseractWorker() {
   return tesseractWorkerPromise;
 }
 
+function canvasToBlob(canvas, fallbackBlob) {
+  return new Promise((resolve) => canvas.toBlob((result) => resolve(result || fallbackBlob), "image/jpeg", .94));
+}
+
 async function prepareTicketImage(blob) {
-  if (!("createImageBitmap" in window)) return blob;
+  if (!("createImageBitmap" in window)) return { image: blob, regions: [] };
   const bitmap = await createImageBitmap(blob);
   try {
     const scale = Math.min(1, 2600 / Math.max(bitmap.width, bitmap.height));
@@ -574,7 +578,22 @@ async function prepareTicketImage(blob) {
       image.data[i + 2] = normalized;
     }
     context.putImageData(image, 0, 0);
-    return await new Promise((resolve) => canvas.toBlob((result) => resolve(result || blob), "image/jpeg", .94));
+    const regionDefinitions = [
+      { name: "Customer and address area", left: .43, top: .12, width: .54, height: .36, scale: 2 },
+      { name: "Subtotal area", left: .67, top: .66, width: .31, height: .22, scale: 2.5 }
+    ];
+    const regions = await Promise.all(regionDefinitions.map(async (region) => {
+      const x = Math.round(canvas.width * region.left);
+      const y = Math.round(canvas.height * region.top);
+      const width = Math.max(1, Math.round(canvas.width * region.width));
+      const height = Math.max(1, Math.round(canvas.height * region.height));
+      const crop = document.createElement("canvas");
+      crop.width = Math.round(width * region.scale);
+      crop.height = Math.round(height * region.scale);
+      crop.getContext("2d").drawImage(canvas, x, y, width, height, 0, 0, crop.width, crop.height);
+      return { name: region.name, image: await canvasToBlob(crop, blob) };
+    }));
+    return { image: await canvasToBlob(canvas, blob), regions };
   } finally {
     bitmap.close?.();
   }
@@ -610,11 +629,16 @@ function parseTicketDate(value) {
 }
 
 function amountFromLine(line, allowBareNumber = false) {
-  const matches = line.match(/(?:\$\s*|USD\s*)\d[\d,]*(?:\.\d{1,2})?/gi);
-  const raw = matches?.[0] || (allowBareNumber ? line.match(/\d[\d,]*(?:\.\d{1,2})?/)?.[0] : null);
+  const matches = line.match(/(?:[$£€]\s*|USD\s*)\d[\d,]*(?:\.\d{1,2})?/gi);
+  const bareText = line.replace(/[\d,.\s:$£€()-]/g, "");
+  const raw = matches?.[0] || (allowBareNumber && !/[a-z]/i.test(bareText) ? line.match(/\d[\d,]*(?:\.\d{1,2})?/)?.[0] : null);
   if (!raw) return "";
   const amount = Number(raw.replace(/[^\d.]/g, ""));
   return Number.isFinite(amount) ? amount.toFixed(2) : "";
+}
+
+function hasStreetAddress(value) {
+  return /\b\d{1,6}\s+[\w.'#-]+(?:\s+[\w.'#-]+){0,5}\s+(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|highway|hwy|way|court|ct|circle|cir|parkway|pkwy|place|pl|terrace|ter)\b/i.test(value);
 }
 
 function extractTicketFields(text) {
@@ -623,7 +647,6 @@ function extractTicketFields(text) {
   const customerLabel = /^(?:customer(?:\s+name)?|client|establishment|business\s+name|account|contact|bill\s+to)\s*[:#-]?\s*(.*)$/i;
   const addressLabel = /^(?:(?:service|job|work)\s+)?(?:address|location)\s*[:#-]?\s*(.*)$/i;
   const genericHeading = /^(?:job\s*ticket|work\s*order|service\s*ticket|invoice|receipt|customer|address|date|description|technician|phone|fax)$/i;
-  const streetAddress = /\b\d{1,6}\s+[\w.'#-]+(?:\s+[\w.'#-]+){0,5}\s+(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|highway|hwy|way|court|ct|circle|cir|parkway|pkwy|place|pl|terrace|ter)\b/i;
   const numberedAddress = /^\s*\d{1,6}\s+[a-z][\w.'#-]*(?:\s+[\w.'#-]+){0,6}(?:,.*)?$/i;
 
   for (let i = 0; i < lines.length; i++) {
@@ -636,7 +659,7 @@ function extractTicketFields(text) {
     result.customer = lines.find((line) =>
       !genericHeading.test(line) &&
       !/^\$?\s*[\d,.]+/.test(line) &&
-      !streetAddress.test(line) &&
+      !hasStreetAddress(line) &&
       !parseTicketDate(line) &&
       !/\b(?:subtotal|total|tax|phone|fax|date|invoice|ticket|technician|vendor|store\s+number|office|home|cell|commercial|residential|insured|estimates|independently|operated|since|www)\b/i.test(line)
     )?.slice(0, 80) || "";
@@ -655,7 +678,7 @@ function extractTicketFields(text) {
     break;
   }
   if (!result.address) {
-    const streetLine = lines.findIndex((line) => streetAddress.test(line));
+    const streetLine = lines.findIndex(hasStreetAddress);
     const addressLine = streetLine >= 0
       ? streetLine
       : lines.findIndex((line) => numberedAddress.test(line) && !/^\d{3}[\s().-]*\d{3}/.test(line));
@@ -674,8 +697,9 @@ function extractTicketFields(text) {
     const line = normalizedPriceLines[labeledPrice];
     const labelMatch = line.match(preferredPriceLine);
     const labelText = line.slice((labelMatch?.index || 0) + (labelMatch?.[0].length || 0)).split(/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i)[0];
+    const followingLine = lines[labeledPrice + 1] || "";
     result.price = amountFromLine(labelText, true) ||
-      amountFromLine(lines[labeledPrice + 1] || "", true);
+      (!/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i.test(followingLine) ? amountFromLine(followingLine, true) : "");
     if (!result.price) {
       for (let i = labeledPrice + 1; i < Math.min(lines.length, labeledPrice + 4); i++) {
         if (/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i.test(lines[i])) break;
@@ -714,17 +738,40 @@ async function recognizeTicket(blob) {
   $("#camera-message").textContent = "Preparing ticket image for on-device reading.";
   try {
     const worker = await getTesseractWorker();
-    const preparedImage = await prepareTicketImage(blob);
-    const firstPass = await worker.recognize(preparedImage);
+    let prepared;
+    try {
+      prepared = await prepareTicketImage(blob);
+    } catch (error) {
+      console.warn("Ticket preprocessing failed; using the original photo.", error);
+      prepared = { image: blob, regions: [] };
+    }
+    const firstPass = await worker.recognize(prepared.image);
     let best = firstPass.data;
-    if (preparedImage !== blob && (best.confidence < 62 || best.text.trim().length < 20)) {
+    if (prepared.image !== blob && (best.confidence < 62 || best.text.trim().length < 20)) {
       $("#camera-message").textContent = "Checking the original photo for clearer text.";
       const originalPass = await worker.recognize(blob);
       if (originalPass.data.confidence > best.confidence || originalPass.data.text.length > best.text.length * 1.5) {
         best = originalPass.data;
       }
     }
-    const result = extractTicketFields(best.text || "");
+    const recognizedTexts = [best.text || ""];
+    let result = extractTicketFields(recognizedTexts[0]);
+    for (const region of prepared.regions) {
+      const needsRegion = region.name === "Customer and address area"
+        ? !result.address || !hasStreetAddress(result.address)
+        : !result.price;
+      if (!needsRegion) continue;
+      $("#camera-message").textContent = `Reading the ${region.name.toLowerCase()}.`;
+      const regionPass = await worker.recognize(region.image);
+      const regionText = regionPass.data.text || "";
+      recognizedTexts.push(`[${region.name}]\n${regionText}`);
+      const regionFields = extractTicketFields(regionText);
+      if (!result.customer && regionFields.customer) result.customer = regionFields.customer;
+      if (!result.address && regionFields.address) result.address = regionFields.address;
+      if (!result.price && regionFields.price) result.price = regionFields.price;
+      if (!result.completionDate && regionFields.completionDate) result.completionDate = regionFields.completionDate;
+    }
+    result.text = recognizedTexts.filter(Boolean).join("\n\n");
     return {
       ...result,
       message: result.text.trim()
