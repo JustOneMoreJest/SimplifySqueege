@@ -671,6 +671,15 @@ function normalizeTicketAddress(value) {
     .trim();
 }
 
+function priceFromSubtotalCrop(text) {
+  const amounts = text.split(/\r?\n/)
+    .filter((line) => !/\b(?:tax|date|JLC)\b/i.test(line))
+    .map((line) => line.match(/(?:[$£€]\s*)?(\d{1,5}[.,]\d{2})\b/)?.[1])
+    .filter(Boolean)
+    .map((amount) => amount.replace(",", "."));
+  return amounts.at(-1) || "";
+}
+
 function extractTicketFields(text) {
   const result = { customer: "", address: "", price: "", completionDate: "", text };
   const lines = text.split(/\r?\n/).map((line) => line.replace(/[|]/g, "I").trim()).filter(Boolean);
@@ -811,7 +820,7 @@ async function recognizeTicket(blob) {
     for (const region of prepared.regions) {
       const needsRegion = region.name === "Customer and address area"
         ? !result.address || !hasStreetAddress(result.address)
-        : !result.price;
+        : true;
       if (!needsRegion) continue;
       $("#camera-message").textContent = `Reading the ${region.name.toLowerCase()}.`;
       const regionPass = await worker.recognize(region.image);
@@ -820,7 +829,9 @@ async function recognizeTicket(blob) {
       const regionFields = extractTicketFields(regionText);
       if (!result.customer && regionFields.customer) result.customer = regionFields.customer;
       result.address = preferRecognizedAddress(result.address, regionFields.address);
-      if (!result.price && regionFields.price) result.price = regionFields.price;
+      if (region.name === "Subtotal area") {
+        result.price = priceFromSubtotalCrop(regionText) || regionFields.price || result.price;
+      } else if (!result.price && regionFields.price) result.price = regionFields.price;
       if (!result.completionDate && regionFields.completionDate) result.completionDate = regionFields.completionDate;
     }
     result.text = recognizedTexts.filter(Boolean).join("\n\n");
