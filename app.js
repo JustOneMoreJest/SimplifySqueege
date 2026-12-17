@@ -25,6 +25,10 @@ let cameraStream = null;
 let replacementJobId = null;
 let toastTimer;
 let dbPromise;
+let tesseractScriptPromise;
+let tesseractWorkerPromise;
+
+const TESSERACT_SCRIPT_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js";
 
 function loadData() {
   try {
@@ -444,31 +448,90 @@ function capturePhoto() {
   }, "image/jpeg", .9);
 }
 
-async function recognizeTicket(blob) {
-  const result = { customer: "", address: "", price: "", completionDate: "", text: "" };
-  if (!("TextDetector" in window)) return { ...result, message: "Automatic text recognition isn’t available in this browser. Check each field and enter the actual completion date." };
-  try {
-    const bitmap = await createImageBitmap(blob);
-    const detector = new TextDetector();
-    const blocks = await detector.detect(bitmap);
-    bitmap.close?.();
-    const lines = blocks.map((block) => block.rawValue?.trim()).filter(Boolean);
-    result.text = lines.join("\n");
-    const priceCandidates = result.text.match(/(?:\$|USD\s*)\s?\d{1,6}(?:[.,]\d{2})?/gi) || [];
-    if (priceCandidates.length) result.price = priceCandidates.at(-1).replace(/[^\d.]/g, "");
-    const dateMatch = result.text.match(/\b(0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])[/-](20\d{2}|\d{2})\b/);
-    if (dateMatch) {
-      const year = dateMatch[3].length === 2 ? `20${dateMatch[3]}` : dateMatch[3];
-      const candidate = new Date(Number(year), Number(dateMatch[1]) - 1, Number(dateMatch[2]), 12);
-      if (!Number.isNaN(candidate.getTime())) result.completionDate = localDateString(candidate);
-    }
-    const textLines = lines.filter((line) => !/^\$?\s?\d/.test(line));
-    if (textLines.length) result.customer = textLines[0].slice(0, 80);
-    return { ...result, message: lines.length ? "Text detected. Review all values carefully; handwritten dates and prices may be inaccurate." : "No text was confidently recognized. Review and enter the ticket details." };
-  } catch (error) {
-    console.warn("On-device text recognition failed.", error);
-    return { ...result, message: "Text recognition could not read this photo. Review and enter the ticket details." };
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (!tesseractScriptPromise) {
+    tesseractScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = TESSERACT_SCRIPT_URL;
+      script.async = true;
+      script.onload = () => window.Tesseract ? resolve(window.Tesseract) : reject(new Error("OCR library did not initialize."));
+      script.onerror = () => reject(new Error("Could not load the on-device OCR engine."));
+      document.head.append(script);
+    }).catch((error) => {
+      tesseractScriptPromise = null;
+      throw error;
+    });
   }
+  return tesseractScriptPromise;
+}
+
+async function getTesseractWorker() {
+  const tesseract = await loadTesseract();
+  if (!tesseractWorkerPromise) {
+    tesseractWorkerPromise = tesseract.createWorker("eng", 1, {
+      logger: ({ status, progress }) => {
+        if (!status) return;
+        const percentage = Number.isFinite(progress) ? ` ${Math.round(progress * 100)}%` : "";
+        $("#camera-message").textContent = `Reading ticket on this device: ${status}${percentage}`;
+      }
+    }).catch((error) => {
+      tesseractWorkerPromise = null;
+      throw error;
+    });
+  }
+  return tesseractWorkerPromise;
+}
+
+function extractTicketFields(text) {
+  const result = { customer: "", address: "", price: "", completionDate: "", text };
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const priceCandidates = text.match(/(?:\$|USD)\s*[\d,]+(?:\.\d{2})?/gi) || [];
+  if (priceCandidates.length) result.price = priceCandidates.at(-1).replace(/[^\d.]/g, "");
+  const dateMatch = text.match(/\b(0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])[/-](20\d{2}|\d{2})\b/);
+  if (dateMatch) {
+    const year = dateMatch[3].length === 2 ? `20${dateMatch[3]}` : dateMatch[3];
+    const candidate = new Date(Number(year), Number(dateMatch[1]) - 1, Number(dateMatch[2]), 12);
+    if (!Number.isNaN(candidate.getTime())) result.completionDate = localDateString(candidate);
+  }
+  const textLines = lines.filter((line) => !/^\$?\s?\d/.test(line));
+  if (textLines.length) result.customer = textLines[0].slice(0, 80);
+  return result;
+}
+
+async function recognizeTicket(blob) {
+  let recognizedText = "";
+  if ("TextDetector" in window) {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      const blocks = await new TextDetector().detect(bitmap);
+      bitmap.close?.();
+      recognizedText = blocks.map((block) => block.rawValue?.trim()).filter(Boolean).join("\n");
+    } catch (error) {
+      console.warn("Native text detection failed; trying the on-device OCR engine.", error);
+    }
+  }
+  if (!recognizedText) {
+    $("#camera-message").textContent = "Loading the on-device text reader. The first scan may take a moment.";
+    try {
+      const worker = await getTesseractWorker();
+      const { data } = await worker.recognize(blob);
+      recognizedText = data.text || "";
+    } catch (error) {
+      console.error("On-device OCR could not run.", error);
+      return {
+        customer: "", address: "", price: "", completionDate: "", text: "",
+        message: "Could not load the on-device text reader. Check your connection, then review and enter the ticket details."
+      };
+    }
+  }
+  const result = extractTicketFields(recognizedText);
+  return {
+    ...result,
+    message: recognizedText.trim()
+      ? "Text read on this device. Check every value, especially handwritten dates and the pre-tax price."
+      : "No text was confidently recognized. Review and enter the ticket details."
+  };
 }
 
 function potentialDuplicates(values, skipId = null) {
