@@ -386,10 +386,11 @@ async function openCamera() {
   $("#use-photo").classList.add("hidden");
   $("#retake-photo").classList.add("hidden");
   $("#photo-file").value = "";
+  $("#file-picker-label").textContent = "Take a photo or choose an image";
   $("#camera-message").textContent = "The photo is stored privately in this app, not your camera roll.";
   $("#camera-dialog").showModal();
   if (!navigator.mediaDevices?.getUserMedia) {
-    $("#camera-message").textContent = "Live camera access is unavailable here. Choose a photo instead.";
+    showPhotoPickerFallback("This browser does not allow live camera access. Use your camera or photo library below.");
     return;
   }
   try {
@@ -398,8 +399,14 @@ async function openCamera() {
     $("#camera-placeholder").classList.add("hidden");
   } catch (error) {
     console.warn("Camera access unavailable.", error);
-    $("#camera-message").textContent = "Camera permission is unavailable. You can choose an existing ticket photo.";
+    showPhotoPickerFallback("Live camera permission was unavailable. Use your camera or photo library below.");
   }
+}
+
+function showPhotoPickerFallback(message) {
+  $("#camera-message").textContent = message;
+  $("#take-photo").classList.add("hidden");
+  $("#file-picker-label").textContent = "Open camera or choose a photo";
 }
 
 function clearStagedPhoto() {
@@ -740,7 +747,8 @@ $("#use-photo").addEventListener("click", useCapturedPhoto);
 $("#retake-photo").addEventListener("click", () => {
   clearStagedPhoto();
   $("#captured-preview").classList.add("hidden");
-  $("#take-photo").classList.remove("hidden");
+  $("#take-photo").classList.toggle("hidden", !cameraStream);
+  $("#file-picker-label").textContent = cameraStream ? "Take a photo or choose an image" : "Open camera or choose a photo";
   $("#use-photo").classList.add("hidden");
   $("#retake-photo").classList.add("hidden");
   if (cameraStream) $("#camera-video").classList.remove("hidden");

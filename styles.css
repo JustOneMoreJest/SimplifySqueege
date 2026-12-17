@@ -139,8 +139,9 @@ h3 { margin: 0; font-size: 15px; }
 .camera-illustration { font-size: 38px; opacity: .8; }
 .camera-message { margin: 10px 0 14px; font-size: 10px; }
 .camera-actions { display: flex; justify-content: center; gap: 8px; }
-.file-picker { display: block; margin: 15px 0 0; color: var(--green); text-align: center; font-size: 10px; font-weight: 600; }
-.file-picker input { display: block; width: 100%; max-width: 260px; margin: 8px auto 0; color: #7c857d; font-size: 10px; }
+.file-picker { position: relative; display: block; width: fit-content; margin: 15px auto 0; padding: 8px 12px; border: 1px solid #e3e7e0; border-radius: 8px; background: #fff; color: var(--green); text-align: center; font-size: 10px; font-weight: 600; cursor: pointer; }
+.file-picker input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
+.file-picker:focus-within { outline: 2px solid #80a58d; outline-offset: 2px; }
 .job-modal { width: min(94vw, 570px); }
 .job-modal form > .modal-top { margin-bottom: 13px; }
 .photo-review { display: flex; align-items: center; gap: 12px; margin-bottom: 15px; padding: 9px; border: 1px solid var(--line); border-radius: 9px; }

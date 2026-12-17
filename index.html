@@ -129,7 +129,10 @@
         <button id="take-photo" class="primary-button" type="button">Take photo</button>
         <button id="use-photo" class="primary-button hidden" type="button">Use photo</button>
       </div>
-      <label class="file-picker">Choose an existing photo<input type="file" id="photo-file" accept="image/*" capture="environment"></label>
+      <label class="file-picker">
+        <span id="file-picker-label">Take a photo or choose an image</span>
+        <input type="file" id="photo-file" accept="image/*" capture="environment">
+      </label>
     </dialog>
 
     <dialog id="job-dialog" class="modal job-modal">
