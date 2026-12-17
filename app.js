@@ -1185,5 +1185,15 @@ $("#settings-form").addEventListener("submit", (event) => {
 render();
 
 if ("serviceWorker" in navigator && location.protocol !== "file:") {
-  window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch((error) => console.error("Offline support could not be enabled.", error)));
+  let reloadingForUpdate = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (reloadingForUpdate) return;
+    reloadingForUpdate = true;
+    window.location.reload();
+  });
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" })
+      .then((registration) => registration.update().catch((error) => console.warn("Could not check for app updates.", error)))
+      .catch((error) => console.error("Offline support could not be enabled.", error));
+  });
 }
