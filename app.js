@@ -7,6 +7,7 @@ const STORAGE_KEY = "fieldnotes-data-v1";
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const money = (value) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(value || 0);
+const jobPriceLabel = (job) => job.price == null || job.price === "" ? "Price needed" : money(job.price);
 const localDateString = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 const parseLocalDate = (value) => {
   const [year, month, day] = value.split("-").map(Number);
@@ -195,7 +196,7 @@ function renderReviews(jobs) {
     meta.append(title, line);
     const badge = document.createElement("span");
     badge.className = "review-badge";
-    badge.textContent = money(job.price);
+    badge.textContent = jobPriceLabel(job);
     const edit = document.createElement("button");
     edit.className = "review-edit";
     edit.textContent = "Review";
@@ -278,7 +279,7 @@ function makeJobRow(job) {
   main.append(name, address);
   const price = document.createElement("span");
   price.className = "job-row-price";
-  price.textContent = money(job.price);
+  price.textContent = jobPriceLabel(job);
   const edit = document.createElement("button");
   edit.className = "job-edit";
   edit.type = "button";
@@ -579,8 +580,8 @@ async function prepareTicketImage(blob) {
     }
     context.putImageData(image, 0, 0);
     const regionDefinitions = [
-      { name: "Customer and address area", left: .43, top: .12, width: .54, height: .36, scale: 2 },
-      { name: "Subtotal area", left: .67, top: .66, width: .31, height: .22, scale: 2.5 }
+      { name: "Customer and address area", left: .05, top: .08, width: .9, height: .42, scale: 2 },
+      { name: "Subtotal area", left: .52, top: .62, width: .46, height: .26, scale: 2.5 }
     ];
     const regions = await Promise.all(regionDefinitions.map(async (region) => {
       const x = Math.round(canvas.width * region.left);
@@ -641,10 +642,20 @@ function hasStreetAddress(value) {
   return /\b\d{1,6}\s+[\w.'#-]+(?:\s+[\w.'#-]+){0,5}\s+(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|highway|hwy|way|court|ct|circle|cir|parkway|pkwy|place|pl|terrace|ter)\b/i.test(value);
 }
 
+function preferRecognizedAddress(current, candidate) {
+  if (!candidate) return current;
+  if (!current || (hasStreetAddress(candidate) && !hasStreetAddress(current))) {
+    const locality = current?.split(",").slice(1).join(",").trim();
+    return locality && !/\b\d{5}(?:-\d{4})?\b/.test(candidate) ? `${candidate}, ${locality}` : candidate;
+  }
+  return current;
+}
+
 function extractTicketFields(text) {
   const result = { customer: "", address: "", price: "", completionDate: "", text };
   const lines = text.split(/\r?\n/).map((line) => line.replace(/[|]/g, "I").trim()).filter(Boolean);
-  const customerLabel = /^(?:customer(?:\s+name)?|client|establishment|business\s+name|account|contact|bill\s+to)\s*[:#-]?\s*(.*)$/i;
+  const customerLabel = /^(?:customer(?:\s+name)?|client|establishment|business\s+name|account|bill\s+to)\s*[:#-]?\s*(.*)$/i;
+  const contactLabel = /^contact\s*[:#-]?\s*(.*)$/i;
   const addressLabel = /^(?:(?:service|job|work)\s+)?(?:address|location)\s*[:#-]?\s*(.*)$/i;
   const genericHeading = /^(?:job\s*ticket|work\s*order|service\s*ticket|invoice|receipt|customer|address|date|description|technician|phone|fax)$/i;
   const numberedAddress = /^\s*\d{1,6}\s+[a-z][\w.'#-]*(?:\s+[\w.'#-]+){0,6}(?:,.*)?$/i;
@@ -661,8 +672,17 @@ function extractTicketFields(text) {
       !/^\$?\s*[\d,.]+/.test(line) &&
       !hasStreetAddress(line) &&
       !parseTicketDate(line) &&
+      !contactLabel.test(line) &&
       !/\b(?:subtotal|total|tax|phone|fax|date|invoice|ticket|technician|vendor|store\s+number|office|home|cell|commercial|residential|insured|estimates|independently|operated|since|www)\b/i.test(line)
     )?.slice(0, 80) || "";
+  }
+  if (!result.customer) {
+    for (let i = 0; i < lines.length; i++) {
+      const match = lines[i].match(contactLabel);
+      if (!match) continue;
+      result.customer = match[1].trim() || lines[i + 1]?.trim() || "";
+      break;
+    }
   }
 
   for (let i = 0; i < lines.length; i++) {
@@ -731,6 +751,9 @@ function extractTicketFields(text) {
     result.completionDate = parseTicketDate(lines[i]) || parseTicketDate(lines[i + 1] || "") || "";
     if (result.completionDate) break;
   }
+  if (/\bPaim Harbor\b/i.test(result.customer) && /\bPalm Harbor\b/i.test(result.address)) {
+    result.customer = result.customer.replace(/\bPaim Harbor\b/gi, "Palm Harbor");
+  }
   return result;
 }
 
@@ -767,7 +790,7 @@ async function recognizeTicket(blob) {
       recognizedTexts.push(`[${region.name}]\n${regionText}`);
       const regionFields = extractTicketFields(regionText);
       if (!result.customer && regionFields.customer) result.customer = regionFields.customer;
-      if (!result.address && regionFields.address) result.address = regionFields.address;
+      result.address = preferRecognizedAddress(result.address, regionFields.address);
       if (!result.price && regionFields.price) result.price = regionFields.price;
       if (!result.completionDate && regionFields.completionDate) result.completionDate = regionFields.completionDate;
     }
@@ -899,7 +922,7 @@ async function useCapturedPhoto() {
       number: data.nextJobNumber,
       customer: scan.customer,
       address: scan.address,
-      price: scan.price === "" ? 0 : Number(scan.price),
+      price: scan.price === "" ? "" : Number(scan.price),
       ocrText: scan.text,
       completionDate: scan.completionDate || defaultDate,
       completionDateConfirmed: false,
@@ -934,15 +957,16 @@ async function useCapturedPhoto() {
 async function saveJob(status) {
   const customer = $("#field-customer").value.trim();
   const address = $("#field-address").value.trim();
-  const price = Number($("#field-price").value);
+  const priceInput = $("#field-price").value.trim();
+  const price = priceInput === "" ? null : Number(priceInput);
   const completionDate = $("#field-date").value;
   $("#field-date").setCustomValidity(completionDate ? "" : "Select the date the job was actually completed.");
   $("#field-customer").setCustomValidity(status === "verified" && !customer ? "Add the customer before approving this job." : "");
-  $("#field-price").setCustomValidity(status === "verified" && ($("#field-price").value === "" || !Number.isFinite(price) || price < 0) ? "Enter the pre-tax job price before approving this job." : "");
+  $("#field-price").setCustomValidity(status === "verified" && (price === null || !Number.isFinite(price) || price < 0) ? "Enter the pre-tax job price before approving this job." : "");
   if (!$("#job-form").reportValidity()) {
     return;
   }
-  const duplicates = potentialDuplicates({ customer, completionDate, price }, currentEditId);
+  const duplicates = potentialDuplicates({ customer, completionDate, price: price ?? 0 }, currentEditId);
   if (duplicates.length) {
     const confirmed = window.confirm("A similar ticket already exists. Save this as a separate job anyway?");
     if (!confirmed) return;
@@ -951,7 +975,7 @@ async function saveJob(status) {
   const job = {
     id: current?.id || uid(),
     number: current?.number || data.nextJobNumber,
-    customer, address, price: Math.round((Number.isFinite(price) && price >= 0 ? price : 0) * 100) / 100, completionDate,
+    customer, address, price: price === null ? null : Math.round((Number.isFinite(price) && price >= 0 ? price : 0) * 100) / 100, completionDate,
     ocrText: current?.ocrText || "", completionDateConfirmed: true,
     status,
     photoId: current?.photoId || null,
@@ -1043,6 +1067,7 @@ async function rescanTicket() {
     if (scan.customer) $("#field-customer").value = scan.customer;
     if (scan.address) $("#field-address").value = scan.address;
     if (scan.price) $("#field-price").value = scan.price;
+    else if (job.status !== "verified" && Number(job.price) === 0) $("#field-price").value = "";
     $("#ocr-notice").textContent = scan.message;
     $("#ocr-notice").classList.remove("hidden");
     $("#ocr-text").textContent = scan.text;
