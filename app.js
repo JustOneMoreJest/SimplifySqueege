@@ -651,6 +651,26 @@ function preferRecognizedAddress(current, candidate) {
   return current;
 }
 
+function cleanCustomerName(value) {
+  if (!value) return "";
+  return value
+    .replace(/\s+(?:-|–|—)\s+.*$/, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/[|]+$/, "")
+    .trim()
+    .slice(0, 80);
+}
+
+function normalizeTicketAddress(value) {
+  if (!value) return "";
+  return value
+    .replace(/^\s*(\d{1,6})\s+(?:CRA|CR\s*A|CRI|CR\s*1)(?=\b|\s)/i, "$1 CR-1")
+    .replace(/\bPaim Harbor\b/gi, "Palm Harbor")
+    .replace(/\bFlorida\b/gi, "FL")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 function extractTicketFields(text) {
   const result = { customer: "", address: "", price: "", completionDate: "", text };
   const lines = text.split(/\r?\n/).map((line) => line.replace(/[|]/g, "I").trim()).filter(Boolean);
@@ -684,6 +704,7 @@ function extractTicketFields(text) {
       break;
     }
   }
+  result.customer = cleanCustomerName(result.customer);
 
   for (let i = 0; i < lines.length; i++) {
     const match = lines[i].match(addressLabel);
@@ -709,6 +730,7 @@ function extractTicketFields(text) {
       }
     }
   }
+  result.address = normalizeTicketAddress(result.address);
 
   const normalizedPriceLines = lines.map((line) => line.replace(/\bsub[\s-]?t[o0]t[a@][l1i]\b/gi, "Subtotal"));
   const preferredPriceLine = /(?:pre[\s-]?tax|sub[\s-]?total|job\s*price|price\s*(?:before\s*tax)?|amount)/i;
@@ -736,6 +758,13 @@ function extractTicketFields(text) {
     if (totalLine && totalLabel) {
       result.price = amountFromLine(totalLine.slice((totalLabel.index || 0) + totalLabel[0].length), true);
     }
+  }
+  if (!result.price) {
+    const decimalAmounts = lines
+      .map((line) => line.match(/(?:[$£€]\s*)?(\d{1,5}[.,]\d{2})\b/)?.[1])
+      .filter(Boolean)
+      .map((amount) => amount.replace(",", "."));
+    result.price = decimalAmounts.at(-1) || "";
   }
   if (!result.price) {
     const currencyPrices = lines
