@@ -659,15 +659,6 @@ function parseTicketDate(value) {
   return localDateString(date);
 }
 
-function amountFromLine(line, allowBareNumber = false) {
-  const matches = line.match(/(?:[$£€]\s*|USD\s*)\d[\d,]*(?:\.\d{1,2})?/gi);
-  const bareText = line.replace(/[\d,.\s:$£€()-]/g, "");
-  const raw = matches?.[0] || (allowBareNumber && !/[a-z]/i.test(bareText) ? line.match(/\d[\d,]*(?:\.\d{1,2})?/)?.[0] : null);
-  if (!raw) return "";
-  const amount = Number(raw.replace(/[^\d.]/g, ""));
-  return Number.isFinite(amount) ? amount.toFixed(2) : "";
-}
-
 function hasStreetAddress(value) {
   return /\b\d{1,6}\s+[\w.'#-]+(?:\s+[\w.'#-]+){0,5}\s+(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|highway|hwy|way|court|ct|circle|cir|parkway|pkwy|place|pl|terrace|ter)\b/i.test(value);
 }
@@ -701,13 +692,22 @@ function normalizeTicketAddress(value) {
     .trim();
 }
 
-function priceFromSubtotalCrop(text) {
-  const amounts = text.split(/\r?\n/)
-    .filter((line) => !/\b(?:tax|date|JLC)\b/i.test(line))
-    .map((line) => line.match(/(?:[$£€]\s*)?(\d{1,5}[.,]\d{2})\b/)?.[1])
-    .filter(Boolean)
-    .map((amount) => amount.replace(",", "."));
-  return amounts.at(-1) || "";
+function extractPretaxPrice(lines) {
+  const label = /\b(?:sub[\s-]?t[o0]t[a@][l1i]|pre[\s-]?tax(?:\s+(?:price|total|amount))?|job\s+price|price\s+before\s+tax)\b/i;
+  const amount = /^\s*[:=]?\s*(?:[$£€]\s*|USD\s*)?(\d[\d,]*(?:\.\d{1,2})?)(?=\s|$|[|;])/i;
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(label);
+    if (!match) continue;
+    const remainder = lines[i].slice(match.index + match[0].length);
+    const value = remainder.match(amount);
+    if (value) return Number(value[1].replace(/,/g, "")).toFixed(2);
+    if (!/^\s*[:=]?\s*$/.test(remainder)) continue;
+    const next = lines[i + 1] || "";
+    if (!/^\s*(?:[$£€]\s*|USD\s*)?\d[\d,]*(?:\.\d{1,2})?\s*$/i.test(next)) continue;
+    const nextValue = next.match(amount);
+    if (nextValue) return Number(nextValue[1].replace(/,/g, "")).toFixed(2);
+  }
+  return "";
 }
 
 function extractTicketFields(text) {
@@ -771,47 +771,7 @@ function extractTicketFields(text) {
   }
   result.address = normalizeTicketAddress(result.address);
 
-  const normalizedPriceLines = lines.map((line) => line.replace(/\bsub[\s-]?t[o0]t[a@][l1i]\b/gi, "Subtotal"));
-  const preferredPriceLine = /(?:pre[\s-]?tax|sub[\s-]?total|job\s*price|price\s*(?:before\s*tax)?|amount)/i;
-  const labeledPrice = normalizedPriceLines.findIndex((line) => preferredPriceLine.test(line) && !/\b(?:tax\s+rate|tax\s+id)\b/i.test(line));
-  if (labeledPrice >= 0) {
-    const line = normalizedPriceLines[labeledPrice];
-    const labelMatch = line.match(preferredPriceLine);
-    const labelText = line.slice((labelMatch?.index || 0) + (labelMatch?.[0].length || 0)).split(/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i)[0];
-    const followingLine = lines[labeledPrice + 1] || "";
-    result.price = amountFromLine(labelText, true) ||
-      (!/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i.test(followingLine) ? amountFromLine(followingLine, true) : "");
-    if (!result.price) {
-      for (let i = labeledPrice + 1; i < Math.min(lines.length, labeledPrice + 4); i++) {
-        if (/\b(?:sales\s*tax|tax|total|balance\s+due)\b/i.test(lines[i])) break;
-        if (/^(?:\$\s*|USD\s*)?\d[\d,.]*$/.test(lines[i])) {
-          result.price = amountFromLine(lines[i], true);
-          if (result.price) break;
-        }
-      }
-    }
-  }
-  if (!result.price) {
-    const totalLine = lines.find((line) => /\btotal\b/i.test(line) && !/\bsubtotal\b/i.test(line));
-    const totalLabel = totalLine?.match(/\btotal\b/i);
-    if (totalLine && totalLabel) {
-      result.price = amountFromLine(totalLine.slice((totalLabel.index || 0) + totalLabel[0].length), true);
-    }
-  }
-  if (!result.price) {
-    const decimalAmounts = lines
-      .map((line) => line.match(/(?:[$£€]\s*)?(\d{1,5}[.,]\d{2})\b/)?.[1])
-      .filter(Boolean)
-      .map((amount) => amount.replace(",", "."));
-    result.price = decimalAmounts.at(-1) || "";
-  }
-  if (!result.price) {
-    const currencyPrices = lines
-      .filter((line) => !/\b(?:tax|balance\s+due|amount\s+due)\b/i.test(line))
-      .map((line) => amountFromLine(line))
-      .filter(Boolean);
-    result.price = currencyPrices.at(-1) || "";
-  }
+  result.price = extractPretaxPrice(lines);
 
   for (let i = 0; i < lines.length; i++) {
     if (!/\b(?:completed|completion|actual|performed|work\s+date|service\s+date|date\s+of\s+service)\b/i.test(lines[i])) continue;
@@ -859,16 +819,16 @@ async function recognizeTicket(blob) {
       const regionFields = extractTicketFields(regionText);
       if (!result.customer && regionFields.customer) result.customer = regionFields.customer;
       result.address = preferRecognizedAddress(result.address, regionFields.address);
-      if (region.name === "Subtotal area") {
-        result.price = priceFromSubtotalCrop(regionText) || regionFields.price || result.price;
-      } else if (!result.price && regionFields.price) result.price = regionFields.price;
+      if (!result.price && region.name === "Subtotal area" && regionFields.price) result.price = regionFields.price;
       if (!result.completionDate && regionFields.completionDate) result.completionDate = regionFields.completionDate;
     }
     result.text = recognizedTexts.filter(Boolean).join("\n\n");
     return {
       ...result,
       message: result.text.trim()
-        ? "Text read on this device. Review the recognized text and correct any fields before approving."
+        ? result.price
+          ? "Text read on this device. Review the recognized text and correct any fields before approving."
+          : "Could not confidently read a pre-tax price. Enter or correct the subtotal manually, then review all fields."
         : "No text was confidently recognized. Review and enter the ticket details."
     };
   } catch (error) {
