@@ -144,8 +144,10 @@
           <img id="job-photo" alt="Original job ticket">
           <div class="photo-review-actions">
             <button class="text-button" id="rescan-ticket" type="button">Re-read ticket</button>
-            <button class="text-button" id="replace-photo" type="button">Replace photo</button>
+            <button class="text-button" id="open-job-gallery" type="button">Photos</button>
+            <button class="text-button" id="replace-photo" type="button">Retake photo</button>
           </div>
+          <p id="photo-hint" class="photo-hint hidden"></p>
         </div>
         <div id="ocr-notice" class="notice hidden"></div>
         <details id="ocr-text-details" class="ocr-text-details hidden">
@@ -175,6 +177,11 @@
         <p class="muted">Choose the first day of a known pay period. Every Full Set will run for 14 days from that date.</p>
         <label>Pay period anchor date<input id="anchor-date" type="date" required></label>
         <div class="form-actions"><span class="spacer"></span><button class="primary-button" type="submit">Save settings</button></div>
+        <section class="data-tools" aria-labelledby="gallery-tools-heading">
+          <p class="eyebrow" id="gallery-tools-heading">TICKET PHOTOS</p>
+          <p class="muted">Review every photo used for matching, check its clarity, and choose which one the scanner reads.</p>
+          <button id="open-gallery" class="secondary-button" type="button">Open photo gallery</button>
+        </section>
         <section class="data-tools" aria-labelledby="data-tools-heading">
           <p class="eyebrow" id="data-tools-heading">DATA & BACKUPS</p>
           <p class="muted">Export a backup with your jobs and ticket photos, or restore one on this device.</p>
@@ -187,6 +194,18 @@
           <p class="muted data-reset-note">This permanently deletes all saved jobs and ticket photos from this device.</p>
         </section>
       </form>
+    </dialog>
+
+    <dialog id="gallery-dialog" class="modal gallery-modal">
+      <div class="modal-top"><div><p class="eyebrow">MATCHING PHOTOS</p><h2 id="gallery-title">Ticket photo gallery</h2></div><button class="icon-button" type="button" id="close-gallery" aria-label="Close">×</button></div>
+      <p class="muted gallery-intro">Clarity is a quick on-device estimate of sharpness, lighting, contrast and resolution. The photo marked "Used for scanning" is the one read and matched.</p>
+      <p id="gallery-empty" class="muted hidden">No ticket photos saved yet.</p>
+      <div id="gallery-list"></div>
+    </dialog>
+
+    <dialog id="viewer-dialog" class="modal viewer-modal">
+      <button class="icon-button" type="button" id="close-viewer" aria-label="Close photo">×</button>
+      <img id="viewer-image" alt="Full ticket photo">
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>

@@ -11,7 +11,9 @@ const context = vm.createContext({
   localDateString: (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`,
   $: () => ({ textContent: "" })
 });
-vm.runInContext(`${scanner}; globalThis.parse = extractTicketFields; globalThis.scan = recognizeTicket; globalThis.priceFromAmountColumn = priceFromAmountColumn;`, context);
+vm.runInContext(`${scanner}; globalThis.parse = extractTicketFields; globalThis.scan = recognizeTicket; globalThis.priceFromAmountColumn = priceFromAmountColumn; globalThis.priceFromConsistentTotals = priceFromConsistentTotals;`, context);
+const photoSource = source.slice(source.indexOf("function scorePhotoQuality"), source.indexOf("async function ensurePhotoMeta"));
+vm.runInContext(`${photoSource}; globalThis.scorePhotoQuality = scorePhotoQuality; globalThis.hashDistance = hashDistance; globalThis.bitsToHex = bitsToHex;`, context);
 
 test("extracts a labeled pre-tax subtotal instead of the total", () => {
   for (const text of [
@@ -229,4 +231,28 @@ test("uses a high-resolution amount column when labels are recognized elsewhere"
   assert.equal(result.price, "27.10", JSON.stringify(result));
   assert.equal(options.at(-1).tessedit_pageseg_mode, "4");
   assert.match(result.text, /\[Subtotal amount column\]/);
+});
+
+test("strips a trailing city from the customer name when it matches the address", () => {
+  const fields = context.parse("Country Woods Hair Design Palm Harbor\n831 CR-1\nPalm Harbor FL 34683\nSubtotal $27.10");
+  assert.equal(fields.customer, "Country Woods Hair Design");
+  assert.equal(fields.address, "831 CR-1, Palm Harbor FL 34683");
+});
+
+test("uses amounts that add up as a cross-check for the subtotal", () => {
+  const labels = "Subtotal\nSales Tax\nTotal\n";
+  assert.equal(context.priceFromAmountColumn("5.00\n27.10\n1.90\n29.00", labels), "27.10");
+  assert.equal(context.priceFromConsistentTotals(`${labels}27.10 1.90 29.00`), "27.10");
+  assert.equal(context.priceFromConsistentTotals(`${labels}27.10 3.90 29.00`), "");
+  assert.equal(context.priceFromConsistentTotals("27.10 1.90 29.00"), "");
+});
+
+test("scores photo clarity and compares image hashes", () => {
+  const sharp = context.scorePhotoQuality({ sharpness: 900, contrast: 170, brightness: 190, glare: .01, longSide: 3000 });
+  const blurry = context.scorePhotoQuality({ sharpness: 40, contrast: 60, brightness: 90, glare: .01, longSide: 900 });
+  assert.equal(sharp.label, "Clear");
+  assert.equal(blurry.label, "Poor");
+  assert.ok(blurry.notes.includes("looks blurry"));
+  assert.equal(context.hashDistance("ffffffffffffffff", "fffffffffffffffe"), 1);
+  assert.equal(context.hashDistance("0000000000000000", "ffffffffffffffff"), 64);
 });

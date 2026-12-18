@@ -44,11 +44,12 @@ function loadData() {
     return {
       jobs: Array.isArray(saved.jobs) ? saved.jobs : [],
       anchorDate: saved.anchorDate || localDateString(anchor),
-      nextJobNumber: Number(saved.nextJobNumber) || 1
+      nextJobNumber: Number(saved.nextJobNumber) || 1,
+      photoMeta: saved.photoMeta && typeof saved.photoMeta === "object" && !Array.isArray(saved.photoMeta) ? saved.photoMeta : {}
     };
   } catch (error) {
     console.error("Could not read saved job data.", error);
-    return { jobs: [], anchorDate: localDateString(new Date()), nextJobNumber: 1 };
+    return { jobs: [], anchorDate: localDateString(new Date()), nextJobNumber: 1, photoMeta: {} };
   }
 }
 
@@ -689,7 +690,7 @@ function preferRecognizedAddress(current, candidate) {
 function cleanCustomerName(value) {
   if (!value) return "";
   return value
-    .replace(/\s+(?:-|–|—)\s+.*$/, "")
+    .replace(/(?:\s+(?:-|–|—)\s*|\s*(?:–|—)\s*|\s*-\s+).*$/, "")
     .replace(/\s{2,}/g, " ")
     .replace(/[|]+$/, "")
     .trim()
@@ -704,6 +705,18 @@ function normalizeTicketAddress(value) {
     .replace(/\bFlorida\b/gi, "FL")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+function stripTrailingCity(name, address) {
+  const city = address?.match(/,\s*([A-Za-z][A-Za-z .'-]*?)\s*,?\s+[A-Z]{2}\s+\d{5}/)?.[1]?.trim();
+  if (!name || !city) return name;
+  const escaped = city.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const stripped = name.replace(new RegExp(`[\\s,–—-]+${escaped}$`, "i"), "").trim();
+  return stripped || name;
+}
+
+function amountsAddUp(subtotal, tax, total) {
+  return subtotal > 0 && tax >= 0 && tax <= subtotal * .2 && Math.abs(subtotal + tax - total) <= .021;
 }
 
 function extractPretaxPrice(lines) {
@@ -733,7 +746,20 @@ function priceFromAmountColumn(text, surroundingText) {
     .map((line) => line.match(/^\s*(?:[$£€]\s*)?(\d{1,4}(?:,\d{3})*(?:[.,]\d{2}))\s*$/)?.[1])
     .filter(Boolean)
     .map((amount) => amount.includes(".") ? amount.replaceAll(",", "") : amount.replace(",", "."));
-  return amounts.length === 3 ? Number(amounts[0]).toFixed(2) : "";
+  const values = amounts.map(Number);
+  for (let i = 0; i + 2 < values.length; i++) {
+    if (amountsAddUp(values[i], values[i + 1], values[i + 2])) return values[i].toFixed(2);
+  }
+  return amounts.length === 3 ? values[0].toFixed(2) : "";
+}
+
+function priceFromConsistentTotals(text) {
+  if (!/\bsub[\s-]?t[o0]t[a@][l1i]\b/i.test(text) || !/\btotal\b/i.test(text)) return "";
+  const values = (text.match(/(?<![\d.])\d{1,4}\.\d{2}(?!\d)/g) || []).map(Number);
+  for (let i = 0; i + 2 < values.length; i++) {
+    if (amountsAddUp(values[i], values[i + 1], values[i + 2])) return values[i].toFixed(2);
+  }
+  return "";
 }
 
 function extractTicketFields(text) {
@@ -808,6 +834,7 @@ function extractTicketFields(text) {
   if (/\bPaim Harbor\b/i.test(result.customer) && /\bPalm Harbor\b/i.test(result.address)) {
     result.customer = result.customer.replace(/\bPaim Harbor\b/gi, "Palm Harbor");
   }
+  result.customer = stripTrailingCity(result.customer, result.address);
   return result;
 }
 
@@ -935,6 +962,7 @@ async function recognizeTicket(blob) {
         }
       }
     }
+    if (!result.price) result.price = priceFromConsistentTotals(recognizedTexts.join("\n"));
     result.text = recognizedTexts.filter(Boolean).join("\n\n");
     return {
       ...result,
@@ -1028,6 +1056,7 @@ async function openJobEditor(id = null, defaults = {}) {
     if (image) {
       $("#job-photo").src = URL.createObjectURL(image);
       $("#photo-review").classList.remove("hidden");
+      updatePhotoHint(existing);
     }
   }
   if (defaults.ocrMessage) {
@@ -1041,7 +1070,20 @@ async function openJobEditor(id = null, defaults = {}) {
   }
   updateDateAssignment();
   updateDuplicateWarning();
-  $("#job-dialog").showModal();
+  if (!$("#job-dialog").open) $("#job-dialog").showModal();
+}
+
+function updatePhotoHint(job) {
+  const hint = $("#photo-hint");
+  const photoCount = job ? jobPhotoIds(job).length : 1;
+  $("#open-job-gallery").classList.toggle("hidden", !job);
+  $("#open-job-gallery").textContent = `Photos (${photoCount})`;
+  const meta = job ? data.photoMeta?.[job.photoId] : null;
+  const better = job ? recommendedPhotoId(job) : null;
+  hint.classList.toggle("hidden", !meta);
+  hint.textContent = meta
+    ? `Scanner photo clarity: ${meta.label} (${meta.score}/100).${better ? " A clearer photo is saved for this job — open Photos to switch." : ""}`
+    : "";
 }
 
 function closeJobEditor() {
@@ -1058,6 +1100,14 @@ async function useCapturedPhoto() {
     const photoId = await savePhoto(stagedPhoto);
     const photoBlob = stagedPhoto;
     const scan = await recognizeTicket(photoBlob);
+    let duplicateNote = "";
+    try {
+      const meta = await ensurePhotoMeta(photoId, photoBlob);
+      const match = await findDuplicatePhotoJob(photoId, meta?.hash);
+      if (match) duplicateNote = ` This photo looks like the ticket already saved as #${match.number} ${match.customer || "Untitled job"}. Check before approving.`;
+    } catch (error) {
+      console.error("Could not assess ticket photo clarity.", error);
+    }
     const activePeriod = periodFor();
     const today = new Date();
     today.setHours(12, 0, 0, 0);
@@ -1073,6 +1123,7 @@ async function useCapturedPhoto() {
       completionDateConfirmed: false,
       status: "awaiting-review",
       photoId,
+      extraPhotoIds: [],
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -1089,7 +1140,7 @@ async function useCapturedPhoto() {
     await stopCamera();
     $("#camera-dialog").close();
     clearStagedPhoto();
-    await openJobEditor(scannedJob.id, { ocrMessage: scan.message });
+    await openJobEditor(scannedJob.id, { ocrMessage: scan.message + duplicateNote });
   } catch (error) {
     console.error(error);
     showToast(error.message || "Could not save the photo.");
@@ -1124,6 +1175,7 @@ async function saveJob(status) {
     ocrText: current?.ocrText || "", completionDateConfirmed: true,
     status,
     photoId: current?.photoId || null,
+    extraPhotoIds: current?.extraPhotoIds || [],
     createdAt: current?.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
@@ -1153,21 +1205,13 @@ async function useReplacementPhoto() {
   if (!job || !stagedPhoto) return;
   try {
     const newPhotoId = await savePhoto(stagedPhoto);
-    const oldPhotoId = job.photoId;
-    const updatedJob = { ...job, photoId: newPhotoId, updatedAt: new Date().toISOString() };
+    const updatedJob = { ...job, photoId: newPhotoId, extraPhotoIds: jobPhotoIds(job), updatedAt: new Date().toISOString() };
     const nextData = { ...data, jobs: data.jobs.map((item) => item.id === job.id ? updatedJob : item) };
     if (!saveData(nextData)) {
       await deletePhoto(newPhotoId);
       return;
     }
-    if (oldPhotoId) {
-      try {
-        await deletePhoto(oldPhotoId);
-      } catch (error) {
-        console.error(error);
-        showToast("Photo replaced, but the previous photo could not be removed.");
-      }
-    }
+    await ensurePhotoMeta(newPhotoId, stagedPhoto).catch((error) => console.error("Could not assess ticket photo clarity.", error));
     await stopCamera();
     replacementJobId = null;
     $("#camera-dialog").close();
@@ -1184,10 +1228,12 @@ async function useReplacementPhoto() {
 async function deleteJob() {
   const job = data.jobs.find((item) => item.id === currentEditId);
   if (!job || !window.confirm(`Delete ${job.customer || "this job"} and its ticket photo? This cannot be undone.`)) return;
-  const nextData = { ...data, jobs: data.jobs.filter((item) => item.id !== job.id) };
+  const photoMeta = { ...data.photoMeta };
+  for (const id of jobPhotoIds(job)) delete photoMeta[id];
+  const nextData = { ...data, photoMeta, jobs: data.jobs.filter((item) => item.id !== job.id) };
   if (!saveData(nextData)) return;
   try {
-    await deletePhoto(job.photoId);
+    await Promise.all(jobPhotoIds(job).map(deletePhoto));
   } catch (error) {
     console.error(error);
     showToast("Job deleted, but its photo could not be removed.");
@@ -1197,10 +1243,10 @@ async function deleteJob() {
   showToast("Job deleted.");
 }
 
-async function rescanTicket() {
+async function rescanTicket(skipConfirm = false) {
   const job = data.jobs.find((item) => item.id === currentEditId);
   if (!job?.photoId) return;
-  if (!window.confirm("Read the saved ticket photo again and replace any recognized customer, address, or price fields? You can review and correct everything before saving.")) return;
+  if (!skipConfirm && !window.confirm("Read the saved ticket photo again and replace any recognized customer, address, or price fields? You can review and correct everything before saving.")) return;
 
   const button = $("#rescan-ticket");
   button.disabled = true;
@@ -1314,15 +1360,18 @@ function validateBackup(payload) {
         !["awaiting-review", "needs-correction", "verified"].includes(job.status) ||
         !(job.price === null || job.price === "" || (typeof job.price === "number" && Number.isFinite(job.price) && job.price >= 0)) ||
         !(job.completionDate === "" || isValidDateString(job.completionDate)) ||
-        !(job.photoId == null || typeof job.photoId === "string")) {
+        !(job.photoId == null || typeof job.photoId === "string") ||
+        !(job.extraPhotoIds == null || (Array.isArray(job.extraPhotoIds) && job.extraPhotoIds.every((id) => typeof id === "string")))) {
       throw new Error("The backup contains an invalid job record.");
     }
     jobIds.add(job.id);
-    if (job.photoId && !photoIds.has(job.photoId)) {
+    job.extraPhotoIds = job.extraPhotoIds || [];
+    if ([job.photoId, ...job.extraPhotoIds].some((id) => id && !photoIds.has(id))) {
       throw new Error("A job in the backup refers to a missing ticket photo.");
     }
   }
-  return { data: backupData, photos };
+  const photoMeta = backupData.photoMeta && typeof backupData.photoMeta === "object" && !Array.isArray(backupData.photoMeta) ? backupData.photoMeta : {};
+  return { data: { ...backupData, photoMeta }, photos };
 }
 
 async function exportBackup() {
@@ -1399,6 +1448,258 @@ async function resetAllAppData() {
   showToast("All saved jobs and ticket photos were deleted.");
 }
 
+const jobPhotoIds = (job) => [...new Set([job.photoId, ...(Array.isArray(job.extraPhotoIds) ? job.extraPhotoIds : [])].filter(Boolean))];
+
+async function analyzePhoto(blob) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const scale = Math.min(1, 640 / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(9, Math.round(bitmap.width * scale));
+    const height = Math.max(9, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(bitmap, 0, 0, width, height);
+    const pixels = context.getImageData(0, 0, width, height).data;
+    const gray = new Float32Array(width * height);
+    const histogram = new Uint32Array(256);
+    for (let i = 0; i < gray.length; i++) {
+      const value = pixels[i * 4] * .299 + pixels[i * 4 + 1] * .587 + pixels[i * 4 + 2] * .114;
+      gray[i] = value;
+      histogram[Math.round(value)]++;
+    }
+    let laplacianSum = 0;
+    let laplacianSquares = 0;
+    let samples = 0;
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = y * width + x;
+        const edge = 4 * gray[i] - gray[i - 1] - gray[i + 1] - gray[i - width] - gray[i + width];
+        laplacianSum += edge;
+        laplacianSquares += edge * edge;
+        samples++;
+      }
+    }
+    const mean = laplacianSum / samples;
+    const sharpness = laplacianSquares / samples - mean * mean;
+    const percentile = (fraction) => {
+      let sum = 0;
+      for (let value = 0; value < 256; value++) {
+        sum += histogram[value];
+        if (sum >= gray.length * fraction) return value;
+      }
+      return 255;
+    };
+    const contrast = percentile(.95) - percentile(.05);
+    const brightness = percentile(.7);
+    const glare = histogram.slice(252).reduce((total, count) => total + count, 0) / gray.length;
+
+    const hashCanvas = document.createElement("canvas");
+    hashCanvas.width = 9;
+    hashCanvas.height = 8;
+    const hashContext = hashCanvas.getContext("2d", { willReadFrequently: true });
+    hashContext.drawImage(bitmap, 0, 0, 9, 8);
+    const small = hashContext.getImageData(0, 0, 9, 8).data;
+    let bits = "";
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        const a = small[(y * 9 + x) * 4] * .299 + small[(y * 9 + x) * 4 + 1] * .587 + small[(y * 9 + x) * 4 + 2] * .114;
+        const b = small[(y * 9 + x + 1) * 4] * .299 + small[(y * 9 + x + 1) * 4 + 1] * .587 + small[(y * 9 + x + 1) * 4 + 2] * .114;
+        bits += a > b ? "1" : "0";
+      }
+    }
+    return { ...scorePhotoQuality({ sharpness, contrast, brightness, glare, longSide: Math.max(bitmap.width, bitmap.height) }), hash: bitsToHex(bits) };
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+function scorePhotoQuality({ sharpness, contrast, brightness, glare, longSide }) {
+  const clamp = (value) => Math.max(0, Math.min(1, value));
+  const sharp = clamp(sharpness / 450);
+  const contrastScore = clamp((contrast - 40) / 90);
+  const lightScore = brightness < 150 ? clamp((brightness - 60) / 90) : brightness > 245 ? clamp((255 - brightness) / 10) : 1;
+  const resolution = clamp(longSide / 1800);
+  const glarePenalty = clamp((glare - .04) / .2) * .25;
+  const score = Math.round(100 * clamp(sharp * .5 + contrastScore * .2 + lightScore * .15 + resolution * .15 - glarePenalty));
+  const notes = [];
+  if (sharp < .45) notes.push("looks blurry");
+  if (lightScore < .6) notes.push(brightness < 150 ? "too dark" : "washed out");
+  if (contrastScore < .5) notes.push("low contrast");
+  if (glarePenalty > .05) notes.push("glare");
+  if (resolution < .6) notes.push("low resolution");
+  return { score, label: score >= 72 ? "Clear" : score >= 48 ? "Fair" : "Poor", notes };
+}
+
+function bitsToHex(bits) {
+  let hex = "";
+  for (let i = 0; i < bits.length; i += 4) hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
+  return hex;
+}
+
+function hashDistance(a, b) {
+  if (!a || !b || a.length !== b.length) return 64;
+  let distance = 0;
+  for (let i = 0; i < a.length; i++) {
+    let bits = parseInt(a[i], 16) ^ parseInt(b[i], 16);
+    while (bits) {
+      distance += bits & 1;
+      bits >>= 1;
+    }
+  }
+  return distance;
+}
+
+async function ensurePhotoMeta(photoId, blob = null) {
+  const cached = data.photoMeta?.[photoId];
+  if (cached?.hash) return cached;
+  const photo = blob || await getPhoto(photoId);
+  if (!photo) return null;
+  const meta = await analyzePhoto(photo);
+  data = { ...data, photoMeta: { ...data.photoMeta, [photoId]: meta } };
+  saveData(data);
+  return meta;
+}
+
+function recommendedPhotoId(job) {
+  const scored = jobPhotoIds(job).map((id) => [id, data.photoMeta?.[id]?.score]).filter(([, score]) => Number.isFinite(score));
+  if (scored.length < 2) return null;
+  scored.sort((a, b) => b[1] - a[1]);
+  return scored[0][1] - (data.photoMeta[job.photoId]?.score ?? 0) >= 8 ? scored[0][0] : null;
+}
+
+async function findDuplicatePhotoJob(photoId, hash) {
+  if (!hash) return null;
+  for (const job of data.jobs) {
+    for (const id of jobPhotoIds(job)) {
+      if (id === photoId) continue;
+      const meta = await ensurePhotoMeta(id).catch(() => null);
+      if (meta && hashDistance(hash, meta.hash) <= 6) return job;
+    }
+  }
+  return null;
+}
+
+const galleryUrls = [];
+let galleryJobId = null;
+
+function clearGalleryUrls() {
+  while (galleryUrls.length) URL.revokeObjectURL(galleryUrls.pop());
+}
+
+async function openGallery(jobId = null) {
+  galleryJobId = jobId;
+  clearGalleryUrls();
+  const list = $("#gallery-list");
+  list.textContent = "";
+  const jobs = data.jobs.filter((job) => (!jobId || job.id === jobId) && jobPhotoIds(job).length)
+    .sort((a, b) => b.number - a.number);
+  $("#gallery-title").textContent = jobId ? "Photos for this job" : "Ticket photo gallery";
+  $("#gallery-empty").classList.toggle("hidden", jobs.length > 0);
+  if (!$("#gallery-dialog").open) $("#gallery-dialog").showModal();
+  for (const job of jobs) {
+    const section = document.createElement("section");
+    section.className = "gallery-job";
+    const heading = document.createElement("h3");
+    heading.textContent = `#${job.number} ${job.customer || "Untitled job"} · ${jobPriceLabel(job)}`;
+    const grid = document.createElement("div");
+    grid.className = "gallery-grid";
+    section.append(heading, grid);
+    list.append(section);
+    const recommended = recommendedPhotoId(job);
+    for (const id of jobPhotoIds(job)) {
+      const blob = await getPhoto(id).catch(() => null);
+      if (!blob) continue;
+      const meta = await ensurePhotoMeta(id, blob).catch((error) => {
+        console.error("Could not assess ticket photo clarity.", error);
+        return null;
+      });
+      grid.append(makePhotoCard(job, id, blob, meta, recommendedPhotoId(job) ?? recommended));
+    }
+  }
+}
+
+function makePhotoCard(job, id, blob, meta, recommended) {
+  const card = document.createElement("article");
+  card.className = "gallery-card";
+  const url = URL.createObjectURL(blob);
+  galleryUrls.push(url);
+  const image = document.createElement("img");
+  image.src = url;
+  image.alt = `Ticket photo for ${job.customer || "job"}`;
+  image.addEventListener("click", () => {
+    $("#viewer-image").src = url;
+    $("#viewer-dialog").showModal();
+  });
+  const badges = document.createElement("div");
+  badges.className = "gallery-badges";
+  if (id === job.photoId) badges.append(makeBadge("Used for scanning", "active"));
+  if (id === recommended) badges.append(makeBadge("Recommended", "recommended"));
+  const quality = document.createElement("p");
+  quality.className = "gallery-quality";
+  quality.textContent = meta ? `${meta.label} · ${meta.score}/100${meta.notes.length ? ` · ${meta.notes.join(", ")}` : ""}` : "Clarity unavailable";
+  const actions = document.createElement("div");
+  actions.className = "gallery-actions";
+  if (id !== job.photoId) {
+    const use = document.createElement("button");
+    use.type = "button";
+    use.className = "text-button";
+    use.textContent = "Use for scanning";
+    use.addEventListener("click", () => setScannerPhoto(job.id, id));
+    actions.append(use);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "text-button danger-text";
+    remove.textContent = "Delete";
+    remove.addEventListener("click", () => deleteExtraPhoto(job.id, id));
+    actions.append(remove);
+  }
+  card.append(image, badges, quality, actions);
+  return card;
+}
+
+function makeBadge(text, kind) {
+  const badge = document.createElement("span");
+  badge.className = `gallery-badge ${kind}`;
+  badge.textContent = text;
+  return badge;
+}
+
+async function setScannerPhoto(jobId, photoId) {
+  const job = data.jobs.find((item) => item.id === jobId);
+  if (!job || !jobPhotoIds(job).includes(photoId)) return;
+  const extraPhotoIds = jobPhotoIds(job).filter((id) => id !== photoId);
+  const updated = { ...job, photoId, extraPhotoIds, updatedAt: new Date().toISOString() };
+  if (!saveData({ ...data, jobs: data.jobs.map((item) => item.id === jobId ? updated : item) })) return;
+  render();
+  await openGallery(galleryJobId);
+  const editorOpen = $("#job-dialog").open && currentEditId === jobId;
+  if (editorOpen) {
+    const photo = await getPhoto(photoId).catch(() => null);
+    if (photo) $("#job-photo").src = URL.createObjectURL(photo);
+    updatePhotoHint(updated);
+  }
+  if (window.confirm("Scanner photo updated. Read the ticket again from this photo now?")) {
+    $("#gallery-dialog").close();
+    if (!editorOpen) await openJobEditor(jobId);
+    await rescanTicket(true);
+  }
+}
+
+async function deleteExtraPhoto(jobId, photoId) {
+  const job = data.jobs.find((item) => item.id === jobId);
+  if (!job || photoId === job.photoId) return;
+  if (!window.confirm("Delete this photo? The scanner photo for this job is not affected.")) return;
+  const photoMeta = { ...data.photoMeta };
+  delete photoMeta[photoId];
+  const updated = { ...job, extraPhotoIds: jobPhotoIds(job).filter((id) => id !== photoId && id !== job.photoId), updatedAt: new Date().toISOString() };
+  if (!saveData({ ...data, photoMeta, jobs: data.jobs.map((item) => item.id === jobId ? updated : item) })) return;
+  await deletePhoto(photoId).catch((error) => console.error(error));
+  render();
+  await openGallery(galleryJobId);
+}
+
 async function handlePhotoFile(file) {
   if (!file) return;
   if (!file.type.startsWith("image/")) {
@@ -1443,7 +1744,18 @@ $("#save-pending").addEventListener("click", () => saveJob("needs-correction"));
 $("#close-job-dialog").addEventListener("click", closeJobEditor);
 $("#delete-job").addEventListener("click", deleteJob);
 $("#replace-photo").addEventListener("click", replacePhoto);
-$("#rescan-ticket").addEventListener("click", rescanTicket);
+$("#rescan-ticket").addEventListener("click", () => rescanTicket());
+$("#open-job-gallery").addEventListener("click", () => {
+  const id = currentEditId;
+  if (id) openGallery(id).catch((error) => showToast(error.message || "Could not open photos."));
+});
+$("#open-gallery").addEventListener("click", () => {
+  $("#settings-dialog").close();
+  openGallery().catch((error) => showToast(error.message || "Could not open the gallery."));
+});
+$("#close-gallery").addEventListener("click", () => $("#gallery-dialog").close());
+$("#gallery-dialog").addEventListener("close", clearGalleryUrls);
+$("#close-viewer").addEventListener("click", () => $("#viewer-dialog").close());
 $("#field-date").addEventListener("change", () => {
   $("#field-date").setCustomValidity("");
   updateDateAssignment();
