@@ -45,11 +45,12 @@ function loadData() {
       jobs: Array.isArray(saved.jobs) ? saved.jobs : [],
       anchorDate: saved.anchorDate || localDateString(anchor),
       nextJobNumber: Number(saved.nextJobNumber) || 1,
-      photoMeta: saved.photoMeta && typeof saved.photoMeta === "object" && !Array.isArray(saved.photoMeta) ? saved.photoMeta : {}
+      photoMeta: saved.photoMeta && typeof saved.photoMeta === "object" && !Array.isArray(saved.photoMeta) ? saved.photoMeta : {},
+      completedSets: Array.isArray(saved.completedSets) ? saved.completedSets.filter(isValidDateString) : []
     };
   } catch (error) {
     console.error("Could not read saved job data.", error);
-    return { jobs: [], anchorDate: localDateString(new Date()), nextJobNumber: 1, photoMeta: {} };
+    return { jobs: [], anchorDate: localDateString(new Date()), nextJobNumber: 1, photoMeta: {}, completedSets: [] };
   }
 }
 
@@ -144,11 +145,40 @@ async function replaceAllPhotos(entries) {
   });
 }
 
+function calendarDay(date) {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+}
+
+function periodStartForDate(date, anchorDate = data.anchorDate) {
+  const anchor = parseLocalDate(anchorDate);
+  const start = new Date(anchor);
+  start.setDate(anchor.getDate() + Math.floor((calendarDay(date) - calendarDay(anchor)) / 14) * 14);
+  return localDateString(start);
+}
+
+function reopenSetsForJobs(jobs) {
+  const affected = new Set(jobs.filter((job) => job && isValidDateString(job.completionDate))
+    .map((job) => periodStartForDate(parseLocalDate(job.completionDate))));
+  return data.completedSets.filter((key) => !affected.has(key));
+}
+
+function verifiedDateRange(jobs, completed) {
+  if (!completed) return "";
+  const dates = jobs.filter((job) => job.status === "verified" && isValidDateString(job.completionDate))
+    .map((job) => job.completionDate).sort();
+  if (!dates.length) return "";
+  const first = parseLocalDate(dates[0]);
+  const last = parseLocalDate(dates[dates.length - 1]);
+  return dates[0] === dates[dates.length - 1]
+    ? first.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })
+    : periodLabel(first, last);
+}
+
 function periodFor(offset = activeOffset) {
   const anchor = parseLocalDate(data.anchorDate);
   const today = new Date();
   today.setHours(12, 0, 0, 0);
-  const currentIndex = Math.floor((today - anchor) / (14 * 86400000));
+  const currentIndex = Math.floor((calendarDay(today) - calendarDay(anchor)) / 14);
   const start = new Date(anchor);
   start.setDate(anchor.getDate() + (currentIndex + offset) * 14);
   const end = new Date(start);
@@ -187,6 +217,7 @@ function render() {
   const jobs = currentJobs();
   const verified = jobs.filter((job) => job.status === "verified");
   const pending = jobs.filter((job) => job.status !== "verified");
+  const completed = data.completedSets.includes(localDateString(period.start));
   const confirmedIncome = verified.reduce((total, job) => total + Number(job.price || 0), 0);
   const projectedIncome = jobs.reduce((total, job) => total + Number(job.price || 0), 0);
   $("#set-number").textContent = `#${String(period.setNumber).padStart(3, "0")}`;
@@ -195,6 +226,8 @@ function render() {
   $("#projected-commission").textContent = money(projectedIncome * .15);
   $("#verified-count").textContent = verified.length;
   $("#pending-count").textContent = pending.length;
+  $("#complete-set").textContent = completed ? "Reopen Full Set" : "Mark Full Set complete";
+  $("#set-status").textContent = completed ? "Complete" : "In progress";
   $("#reference-amount").textContent = money(projectedIncome * referenceRate / 100);
   $$(".segmented button").forEach((button) => button.classList.toggle("selected", Number(button.dataset.rate) === referenceRate));
   renderReviews(pending);
@@ -329,7 +362,8 @@ function renderReport(jobs) {
   content.replaceChildren();
   const title = document.createElement("div");
   title.className = "report-title";
-  title.textContent = `BIWEEKLY PAY REPORT ${String(period.setNumber).padStart(3, "0")} · ${periodLabel(period.start, period.end)}`;
+  const range = verifiedDateRange(jobs, data.completedSets.includes(localDateString(period.start)));
+  title.textContent = `BIWEEKLY PAY REPORT ${String(period.setNumber).padStart(3, "0")}${range ? ` · ${range}` : ""}`;
   content.append(title);
   if (!verified.length) {
     const empty = document.createElement("p");
@@ -1006,13 +1040,13 @@ function updateDateAssignment() {
   const selected = parseLocalDate(date);
   const { start, end } = periodFor();
   if (selected < start || selected > end) {
-    const offset = Math.floor((selected - start) / (14 * 86400000));
-    const target = periodFor(offset);
-    const dayIndex = Math.floor((selected - target.start) / 86400000);
+    const offset = Math.floor((calendarDay(selected) - calendarDay(start)) / 14);
+    const target = periodFor(activeOffset + offset);
+    const dayIndex = calendarDay(selected) - calendarDay(target.start);
     $("#date-assignment").textContent = `Week ${dayIndex < 7 ? "1" : "2"} · ${DAY_NAMES[(selected.getDay() + 6) % 7]} · another Full Set (${periodLabel(target.start, target.end)})`;
     return;
   }
-  const index = Math.floor((selected - start) / 86400000);
+  const index = calendarDay(selected) - calendarDay(start);
   $("#date-assignment").textContent = `Week ${index < 7 ? "1" : "2"} · ${DAY_NAMES[(selected.getDay() + 6) % 7]} · Actual completion date`;
 }
 
@@ -1127,9 +1161,11 @@ async function useCapturedPhoto() {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
+    const dataBeforeScanCount = data.completedSets.length;
     const nextData = {
       ...data,
       jobs: [...data.jobs, scannedJob],
+      completedSets: reopenSetsForJobs([scannedJob]),
       nextJobNumber: data.nextJobNumber + 1
     };
     if (!saveData(nextData)) {
@@ -1141,6 +1177,7 @@ async function useCapturedPhoto() {
     $("#camera-dialog").close();
     clearStagedPhoto();
     await openJobEditor(scannedJob.id, { ocrMessage: scan.message + duplicateNote });
+    if (nextData.completedSets.length < dataBeforeScanCount) showToast("Full Set reopened because a ticket was added.");
   } catch (error) {
     console.error(error);
     showToast(error.message || "Could not save the photo.");
@@ -1179,17 +1216,22 @@ async function saveJob(status) {
     createdAt: current?.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
+  const changed = !current || ["customer", "address", "price", "completionDate", "completionDateConfirmed", "status"]
+    .some((key) => current[key] !== job[key]);
+  const completedSets = changed ? reopenSetsForJobs([current, job]) : data.completedSets;
+  const reopened = completedSets.length < data.completedSets.length;
   const nextData = {
     ...data,
     jobs: current ? data.jobs.map((item) => item.id === current.id ? job : item) : [...data.jobs, job],
+    completedSets,
     nextJobNumber: data.nextJobNumber + (current ? 0 : 1)
   };
   if (!saveData(nextData)) return;
   const activeStart = periodFor().start;
-  activeOffset = Math.floor((parseLocalDate(completionDate) - activeStart) / (14 * 86400000));
+  activeOffset += Math.floor((calendarDay(parseLocalDate(completionDate)) - calendarDay(activeStart)) / 14);
   closeJobEditor();
   render();
-  showToast(status === "verified" ? "Job approved and added to your Full Set." : "Job saved for review.");
+  showToast(reopened ? "Job saved. The affected Full Set was reopened." : status === "verified" ? "Job approved and added to your Full Set." : "Job saved for review.");
 }
 
 async function replacePhoto() {
@@ -1230,7 +1272,9 @@ async function deleteJob() {
   if (!job || !window.confirm(`Delete ${job.customer || "this job"} and its ticket photo? This cannot be undone.`)) return;
   const photoMeta = { ...data.photoMeta };
   for (const id of jobPhotoIds(job)) delete photoMeta[id];
-  const nextData = { ...data, photoMeta, jobs: data.jobs.filter((item) => item.id !== job.id) };
+  const completedSets = reopenSetsForJobs([job]);
+  const reopened = completedSets.length < data.completedSets.length;
+  const nextData = { ...data, photoMeta, completedSets, jobs: data.jobs.filter((item) => item.id !== job.id) };
   if (!saveData(nextData)) return;
   try {
     await Promise.all(jobPhotoIds(job).map(deletePhoto));
@@ -1240,7 +1284,7 @@ async function deleteJob() {
   }
   closeJobEditor();
   render();
-  showToast("Job deleted.");
+  showToast(reopened ? "Job deleted. The Full Set was reopened." : "Job deleted.");
 }
 
 async function rescanTicket(skipConfirm = false) {
@@ -1332,7 +1376,10 @@ function validateBackup(payload) {
   }
   const backupData = payload.data;
   if (!backupData || !Array.isArray(backupData.jobs) || !isValidDateString(backupData.anchorDate) ||
-      !Number.isInteger(backupData.nextJobNumber) || backupData.nextJobNumber < 1 || !Array.isArray(payload.photos)) {
+      !Number.isInteger(backupData.nextJobNumber) || backupData.nextJobNumber < 1 || !Array.isArray(payload.photos) ||
+      !(backupData.completedSets == null || (Array.isArray(backupData.completedSets) &&
+        backupData.completedSets.every(isValidDateString) &&
+        new Set(backupData.completedSets).size === backupData.completedSets.length))) {
     throw new Error("The backup file is missing required job or pay-period data.");
   }
 
@@ -1371,7 +1418,16 @@ function validateBackup(payload) {
     }
   }
   const photoMeta = backupData.photoMeta && typeof backupData.photoMeta === "object" && !Array.isArray(backupData.photoMeta) ? backupData.photoMeta : {};
-  return { data: { ...backupData, photoMeta }, photos };
+  const completedSets = backupData.completedSets || [];
+  for (const key of completedSets) {
+    const jobs = backupData.jobs.filter((job) => job.completionDate &&
+      periodStartForDate(parseLocalDate(job.completionDate), backupData.anchorDate) === key);
+    if (periodStartForDate(parseLocalDate(key), backupData.anchorDate) !== key ||
+        !jobs.length || jobs.some((job) => job.status !== "verified")) {
+      throw new Error("The backup contains an invalid completed Full Set.");
+    }
+  }
+  return { data: { ...backupData, photoMeta, completedSets }, photos };
 }
 
 async function exportBackup() {
@@ -1774,6 +1830,23 @@ $("#next-set").addEventListener("click", () => {
   if (activeOffset < 0) activeOffset++;
   render();
 });
+$("#complete-set").addEventListener("click", () => {
+  const key = localDateString(periodFor().start);
+  const completed = data.completedSets.includes(key);
+  const jobs = currentJobs();
+  if (!completed && !jobs.some((job) => job.status === "verified")) {
+    showToast("Approve at least one job before completing this Full Set.");
+    return;
+  }
+  if (!completed && jobs.some((job) => job.status !== "verified")) {
+    showToast("Review or remove the remaining unverified tickets before completing this Full Set.");
+    return;
+  }
+  const completedSets = completed ? data.completedSets.filter((item) => item !== key) : [...data.completedSets, key];
+  if (!saveData({ ...data, completedSets })) return;
+  render();
+  showToast(completed ? "Full Set reopened." : "Full Set complete.");
+});
 $("#collapse-days").addEventListener("click", () => {
   const shouldExpand = !$$(".day-summary[aria-expanded='true']").length;
   $$(".day-summary").forEach((button) => {
@@ -1799,12 +1872,14 @@ $("#settings-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const anchorDate = $("#anchor-date").value;
   if (!anchorDate) return;
-  const nextData = { ...data, anchorDate };
+  const completedSets = data.completedSets.filter((key) => periodStartForDate(parseLocalDate(key), anchorDate) === key);
+  const reopened = completedSets.length < data.completedSets.length;
+  const nextData = { ...data, anchorDate, completedSets };
   if (!saveData(nextData)) return;
   activeOffset = 0;
   $("#settings-dialog").close();
   render();
-  showToast("Pay period dates updated.");
+  showToast(reopened ? "Pay periods updated. Affected Full Sets were reopened." : "Pay period dates updated.");
 });
 $("#export-backup").addEventListener("click", () => {
   exportBackup().catch((error) => {

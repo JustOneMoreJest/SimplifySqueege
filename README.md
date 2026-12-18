@@ -20,6 +20,8 @@ Use **Scan a ticket** to capture an image in the app, or select an existing phot
 
 Potential duplicates are flagged for review by matching customer/date or date/price; the user decides whether the ticket is a separate job. Reports include verified jobs only and can be printed/saved as PDF or exported as CSV. The earnings summary distinguishes confirmed commission from projected commission, which includes jobs still awaiting review.
 
+Use **Mark Full Set complete** after reviewing all tickets in that set. The report then shows the earliest and latest verified completion dates, rather than the pay-period boundaries. Reopen the set to hide that range; adding, deleting, or changing a job also reopens affected sets so they can be reviewed again. Completion status is included in backups.
+
 ## Data and privacy
 
 Records and photos remain in the browser's local storage for this origin. In Settings, **Export backup** downloads a JSON file containing all job records and ticket photos; **Import backup** validates and replaces the current app data with a backup. Keep the backup somewhere safe, since it contains private customer information and original ticket images. **Reset all app data** permanently removes all saved jobs and ticket photos from this device after confirmation. Clearing browser site data, uninstalling a browser, or switching devices can also remove access to local data. The app does not sync or upload backups to a server.
