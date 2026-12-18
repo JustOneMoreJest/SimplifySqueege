@@ -785,6 +785,40 @@ function extractTicketFields(text) {
   return result;
 }
 
+async function rereadSubtotalRow(worker, image, blocks) {
+  const lines = (blocks || []).flatMap((block) =>
+    (block.paragraphs || []).flatMap((paragraph) => paragraph.lines || [])
+  );
+  const line = lines.find((item) => /\bsub[\s-]?t[o0]t[a@][l1i]\b/i.test(item.text || ""));
+  if (!line || !line.bbox || !("createImageBitmap" in window)) return null;
+
+  const bitmap = await createImageBitmap(image);
+  try {
+    const { x0, y0, x1, y1 } = line.bbox;
+    if (![x0, y0, x1, y1].every(Number.isFinite) || x0 < 0 || y0 < 0 ||
+        x1 <= x0 || y1 <= y0 || x1 > bitmap.width || y1 > bitmap.height) return null;
+    const height = y1 - y0;
+    const left = Math.max(0, Math.floor(x0 - bitmap.width * .01));
+    const top = Math.max(0, Math.floor(y0 - height * .2));
+    const bottom = Math.min(bitmap.height, Math.ceil(y1 + height * .2));
+    const canvas = document.createElement("canvas");
+    canvas.width = (bitmap.width - left) * 2;
+    canvas.height = (bottom - top) * 2;
+    canvas.getContext("2d").drawImage(bitmap, left, top, bitmap.width - left, bottom - top, 0, 0, canvas.width, canvas.height);
+    const crop = await new Promise((resolve, reject) => {
+      canvas.toBlob((result) => result ? resolve(result) : reject(new Error("Could not prepare the subtotal row.")), "image/png");
+    });
+    await worker.setParameters({ tessedit_pageseg_mode: "7" });
+    try {
+      return (await worker.recognize(crop)).data.text || "";
+    } finally {
+      await worker.setParameters({ tessedit_pageseg_mode: "3" });
+    }
+  } finally {
+    bitmap.close?.();
+  }
+}
+
 async function recognizeTicket(blob) {
   $("#camera-message").textContent = "Preparing ticket image for on-device reading.";
   try {
@@ -796,13 +830,15 @@ async function recognizeTicket(blob) {
       console.warn("Ticket preprocessing failed; using the original photo.", error);
       prepared = { image: blob, regions: [] };
     }
-    const firstPass = await worker.recognize(prepared.image);
+    const firstPass = await worker.recognize(prepared.image, {}, { blocks: true });
     let best = firstPass.data;
+    let bestImage = prepared.image;
     if (prepared.image !== blob && (best.confidence < 62 || best.text.trim().length < 20)) {
       $("#camera-message").textContent = "Checking the original photo for clearer text.";
-      const originalPass = await worker.recognize(blob);
+      const originalPass = await worker.recognize(blob, {}, { blocks: true });
       if (originalPass.data.confidence > best.confidence || originalPass.data.text.length > best.text.length * 1.5) {
         best = originalPass.data;
+        bestImage = blob;
       }
     }
     const recognizedTexts = [best.text || ""];
@@ -822,13 +858,29 @@ async function recognizeTicket(blob) {
       if (!result.price && region.name === "Subtotal area" && regionFields.price) result.price = regionFields.price;
       if (!result.completionDate && regionFields.completionDate) result.completionDate = regionFields.completionDate;
     }
+    let rowReadFailed = false;
+    if (!result.price) {
+      $("#camera-message").textContent = "Reading the subtotal row.";
+      try {
+        const rowText = await rereadSubtotalRow(worker, bestImage, best.blocks);
+        if (rowText) {
+          recognizedTexts.push(`[Subtotal row]\n${rowText}`);
+          result.price = extractPretaxPrice(rowText.split(/\r?\n/));
+        }
+      } catch (error) {
+        rowReadFailed = true;
+        console.error("Could not reread the subtotal row.", error);
+      }
+    }
     result.text = recognizedTexts.filter(Boolean).join("\n\n");
     return {
       ...result,
       message: result.text.trim()
         ? result.price
           ? "Text read on this device. Review the recognized text and correct any fields before approving."
-          : "Could not confidently read a pre-tax price. Enter or correct the subtotal manually, then review all fields."
+          : rowReadFailed
+            ? "Could not reread the subtotal row. Enter or correct the pre-tax price manually, then review all fields."
+            : "Could not confidently read a pre-tax price. Enter or correct the subtotal manually, then review all fields."
         : "No text was confidently recognized. Review and enter the ticket details."
     };
   } catch (error) {
