@@ -808,12 +808,7 @@ async function rereadSubtotalRow(worker, image, blocks) {
     const crop = await new Promise((resolve, reject) => {
       canvas.toBlob((result) => result ? resolve(result) : reject(new Error("Could not prepare the subtotal row.")), "image/png");
     });
-    await worker.setParameters({ tessedit_pageseg_mode: "7" });
-    try {
-      return (await worker.recognize(crop)).data.text || "";
-    } finally {
-      await worker.setParameters({ tessedit_pageseg_mode: "3" });
-    }
+    return (await worker.recognize(crop, { tessedit_pageseg_mode: "7" })).data.text || "";
   } finally {
     bitmap.close?.();
   }
@@ -859,10 +854,9 @@ async function recognizeTicket(blob) {
       if (!result.completionDate && regionFields.completionDate) result.completionDate = regionFields.completionDate;
     }
     let rowReadFailed = false;
-    if (!result.price) {
-      $("#camera-message").textContent = "Reading the subtotal row.";
+    const trySubtotalRow = async (image, page) => {
       try {
-        const rowText = await rereadSubtotalRow(worker, bestImage, best.blocks);
+        const rowText = await rereadSubtotalRow(worker, image, page.blocks);
         if (rowText) {
           recognizedTexts.push(`[Subtotal row]\n${rowText}`);
           result.price = extractPretaxPrice(rowText.split(/\r?\n/));
@@ -870,6 +864,32 @@ async function recognizeTicket(blob) {
       } catch (error) {
         rowReadFailed = true;
         console.error("Could not reread the subtotal row.", error);
+      }
+    };
+    if (!result.price) {
+      $("#camera-message").textContent = "Reading the subtotal row.";
+      await trySubtotalRow(bestImage, best);
+    }
+    if (!result.price) {
+      const subtotalRegion = prepared.regions.find((region) => region.name === "Subtotal area");
+      const retries = [
+        { name: "Original photo, sparse text", image: blob, mode: "11" },
+        { name: "Original photo, single block", image: blob, mode: "6" },
+        ...(subtotalRegion ? [{ name: "Subtotal area, sparse text", image: subtotalRegion.image, mode: "11" }] : [])
+      ];
+      for (const retry of retries) {
+        $("#camera-message").textContent = `Checking ${retry.name.toLowerCase()} for the subtotal.`;
+        try {
+          const pass = await worker.recognize(retry.image, { tessedit_pageseg_mode: retry.mode }, { blocks: true });
+          const retryText = pass.data.text || "";
+          if (retryText) recognizedTexts.push(`[${retry.name}]\n${retryText}`);
+          result.price = extractPretaxPrice(retryText.split(/\r?\n/));
+          if (!result.price) await trySubtotalRow(retry.image, pass.data);
+          if (result.price) break;
+        } catch (error) {
+          rowReadFailed = true;
+          console.error(`Could not check ${retry.name.toLowerCase()} for a subtotal.`, error);
+        }
       }
     }
     result.text = recognizedTexts.filter(Boolean).join("\n\n");
