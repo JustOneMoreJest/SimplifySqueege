@@ -11,7 +11,7 @@ const context = vm.createContext({
   localDateString: (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`,
   $: () => ({ textContent: "" })
 });
-vm.runInContext(`${scanner}; globalThis.parse = extractTicketFields; globalThis.scan = recognizeTicket;`, context);
+vm.runInContext(`${scanner}; globalThis.parse = extractTicketFields; globalThis.scan = recognizeTicket; globalThis.priceFromAmountColumn = priceFromAmountColumn;`, context);
 
 test("extracts a labeled pre-tax subtotal instead of the total", () => {
   for (const text of [
@@ -36,6 +36,37 @@ test("does not guess a pre-tax price from total, tax, or unlabeled numbers", () 
   }
 });
 
+test("extracts the customer, clean name, address, and labeled subtotal across the five samples", () => {
+  const samples = [
+    ["Simplepath Retirement - Alt 19", "220 Alt 19", "Simplepath Retirement", "220 Alt 19", "273.83"],
+    ["Armando Galella - Dunedin", "1379 Curlew Road", "Armando Galella", "1379 Curlew Road", "290.00"],
+    ["Optical Outlets - Clearwater", "2436 State Road 580", "Optical Outlets", "2436 State Road 580", "45.00"],
+    ["Mamarome LLC - Clearwater", "616 E Street", "Mamarome LLC", "616 E Street", "200.00"],
+    ["Country Woods Hair Design - Palm Harbor", "831 CR-1", "Country Woods Hair Design", "831 CR-1", "27.10"]
+  ];
+  for (const [nameLine, addressLine, expectedName, expectedAddress, expectedPrice] of samples) {
+    const parsed = context.parse(`${nameLine}\n${addressLine}\nPalm Harbor\nSubtotal ${expectedPrice}\nSales Tax 1.90\nTotal 29.00`);
+    assert.equal(parsed.customer, expectedName);
+    assert.match(parsed.address, new RegExp(expectedAddress.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(parsed.price, expectedPrice);
+  }
+});
+
+test("uses the top amount column entry only with all three invoice labels", () => {
+  const examples = [
+    ["$273.83\n$19.17\n$293.00", "273.83"],
+    ["$290.00\n$0.00\n$290.00", "290.00"],
+    ["$45.00\n$3.15\n$48.15", "45.00"],
+    ["$200.00\n$14.00\n$214.00", "200.00"],
+    ["$27.10\n$1.90\n$29.00", "27.10"]
+  ];
+  for (const [amounts, expectedSubtotal] of examples) {
+    assert.equal(context.priceFromAmountColumn(amounts, "Subtotal\nSales Tax\nTotal"), expectedSubtotal);
+  }
+  assert.equal(context.priceFromAmountColumn("$27.10\n$1.90", "Subtotal\nSales Tax\nTotal"), "");
+  assert.equal(context.priceFromAmountColumn("$27.10\n$1.90\n$29.00", "Subtotal\nTotal"), "");
+});
+
 test("region OCR cannot replace a recognized subtotal with an after-tax total", async () => {
   const passes = [
     "Customer: Example\nSubtotal 27.10\nSales Tax 1.90\nTotal 29.00",
@@ -49,8 +80,8 @@ test("region OCR cannot replace a recognized subtotal with an after-tax total", 
     regions: [{ name: "Subtotal area", image: "crop" }]
   });
   const result = await context.scan("original");
-  assert.equal(result.price, "27.10");
-  assert.match(result.text, /\[Subtotal area\]/);
+  assert.equal(result.price, "27.10", JSON.stringify(result));
+  assert.doesNotMatch(result.text, /\[Subtotal area\]/);
 });
 
 test("unreadable subtotal leaves the price blank and asks for manual entry", async () => {
@@ -123,7 +154,14 @@ test("keeps the price blank and retries alternative scans if the subtotal row fa
       return { data: passes.shift() || { text: "", confidence: 90 } };
     }
   });
-  const result = await context.scan("original");
+  const originalError = context.console.error;
+  context.console.error = () => {};
+  let result;
+  try {
+    result = await context.scan("original");
+  } finally {
+    context.console.error = originalError;
+  }
   assert.equal(result.price, "");
   assert.match(result.message, /could not reread the subtotal row/i);
   assert.deepEqual(modes, ["7", "11", "6", "11"]);
@@ -163,4 +201,32 @@ test("tries sparse region OCR after original-photo passes do not read a subtotal
   const result = await context.scan("original");
   assert.equal(result.price, "27.10");
   assert.match(result.text, /\[Subtotal area, sparse text\]/);
+});
+
+test("uses a high-resolution amount column when labels are recognized elsewhere", async () => {
+  const passes = [
+    { text: "Country Woods Hair Design - Palm Harbor\n831 CRA\nSubtotal ar, 3\nSales Tax £20\nTotal 2000 Jo", confidence: 90 },
+    { text: "otal E10 |\n5 Tax 80 |\n29.00", confidence: 90 },
+    { text: "Subtotal ar, 3\nSales Tax £20\nTotal 2000 Jo", confidence: 90 },
+    { text: "$27.10\n$1.90\n$29.00", confidence: 90 }
+  ];
+  const options = [];
+  context.getTesseractWorker = async () => ({
+    recognize: async (image, recognizeOptions = {}) => {
+      options.push(recognizeOptions);
+      return { data: passes.shift() };
+    }
+  });
+  context.prepareTicketImage = async () => ({
+    image: "prepared",
+    regions: [
+      { name: "Subtotal area", image: "table" },
+      { name: "Subtotal area, high contrast", image: "table-threshold" },
+      { name: "Subtotal amount column", image: "amounts" }
+    ]
+  });
+  const result = await context.scan("original");
+  assert.equal(result.price, "27.10", JSON.stringify(result));
+  assert.equal(options.at(-1).tessedit_pageseg_mode, "4");
+  assert.match(result.text, /\[Subtotal amount column\]/);
 });

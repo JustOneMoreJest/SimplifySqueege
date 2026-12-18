@@ -611,7 +611,9 @@ async function prepareTicketImage(blob) {
     context.putImageData(image, 0, 0);
     const regionDefinitions = [
       { name: "Customer and address area", left: .05, top: .08, width: .9, height: .42, scale: 2 },
-      { name: "Subtotal area", left: .52, top: .62, width: .46, height: .26, scale: 2.5 }
+      { name: "Subtotal area", left: .5, top: .64, width: .49, height: .25, scale: 2.6 },
+      { name: "Subtotal area, high contrast", left: .5, top: .64, width: .49, height: .25, scale: 2.6, threshold: 172 },
+      { name: "Subtotal amount column", left: .79, top: .69, width: .19, height: .19, scale: 4.5, threshold: 172 }
     ];
     const regions = await Promise.all(regionDefinitions.map(async (region) => {
       const x = Math.round(canvas.width * region.left);
@@ -619,9 +621,21 @@ async function prepareTicketImage(blob) {
       const width = Math.max(1, Math.round(canvas.width * region.width));
       const height = Math.max(1, Math.round(canvas.height * region.height));
       const crop = document.createElement("canvas");
-      crop.width = Math.round(width * region.scale);
-      crop.height = Math.round(height * region.scale);
-      crop.getContext("2d").drawImage(canvas, x, y, width, height, 0, 0, crop.width, crop.height);
+      const outputScale = Math.min(region.scale, 2600 / Math.max(width, height));
+      crop.width = Math.max(1, Math.round(width * outputScale));
+      crop.height = Math.max(1, Math.round(height * outputScale));
+      const cropContext = crop.getContext("2d", { willReadFrequently: Boolean(region.threshold) });
+      cropContext.drawImage(canvas, x, y, width, height, 0, 0, crop.width, crop.height);
+      if (region.threshold) {
+        const cropImage = cropContext.getImageData(0, 0, crop.width, crop.height);
+        for (let i = 0; i < cropImage.data.length; i += 4) {
+          const value = cropImage.data[i] < region.threshold ? 0 : 255;
+          cropImage.data[i] = value;
+          cropImage.data[i + 1] = value;
+          cropImage.data[i + 2] = value;
+        }
+        cropContext.putImageData(cropImage, 0, 0);
+      }
       return { name: region.name, image: await canvasToBlob(crop, blob) };
     }));
     return { image: await canvasToBlob(canvas, blob), regions };
@@ -708,6 +722,18 @@ function extractPretaxPrice(lines) {
     if (nextValue) return Number(nextValue[1].replace(/,/g, "")).toFixed(2);
   }
   return "";
+}
+
+function priceFromAmountColumn(text, surroundingText) {
+  const subtotal = /\bsub[\s-]?t[o0]t[a@][l1i]\b/i.test(surroundingText);
+  const tax = /\b(?:sales\s*)?tax\b/i.test(surroundingText);
+  const total = /\btotal\b/i.test(surroundingText);
+  if (!subtotal || !tax || !total) return "";
+  const amounts = text.split(/\r?\n/)
+    .map((line) => line.match(/^\s*(?:[$£€]\s*)?(\d{1,4}(?:,\d{3})*(?:[.,]\d{2}))\s*$/)?.[1])
+    .filter(Boolean)
+    .map((amount) => amount.includes(".") ? amount.replaceAll(",", "") : amount.replace(",", "."));
+  return amounts.length === 3 ? Number(amounts[0]).toFixed(2) : "";
 }
 
 function extractTicketFields(text) {
@@ -841,16 +867,23 @@ async function recognizeTicket(blob) {
     for (const region of prepared.regions) {
       const needsRegion = region.name === "Customer and address area"
         ? !result.address || !hasStreetAddress(result.address)
-        : true;
+        : !result.price;
       if (!needsRegion) continue;
       $("#camera-message").textContent = `Reading the ${region.name.toLowerCase()}.`;
-      const regionPass = await worker.recognize(region.image);
+      const isAmountColumn = region.name === "Subtotal amount column";
+      const regionOptions = isAmountColumn
+        ? { tessedit_pageseg_mode: "4", tessedit_char_whitelist: "0123456789.$," }
+        : {};
+      const regionPass = await worker.recognize(region.image, regionOptions);
       const regionText = regionPass.data.text || "";
       recognizedTexts.push(`[${region.name}]\n${regionText}`);
       const regionFields = extractTicketFields(regionText);
       if (!result.customer && regionFields.customer) result.customer = regionFields.customer;
       result.address = preferRecognizedAddress(result.address, regionFields.address);
       if (!result.price && region.name === "Subtotal area" && regionFields.price) result.price = regionFields.price;
+      if (!result.price && isAmountColumn) {
+        result.price = priceFromAmountColumn(regionText, recognizedTexts.slice(0, -1).join("\n"));
+      }
       if (!result.completionDate && regionFields.completionDate) result.completionDate = regionFields.completionDate;
     }
     let rowReadFailed = false;
@@ -872,18 +905,28 @@ async function recognizeTicket(blob) {
     }
     if (!result.price) {
       const subtotalRegion = prepared.regions.find((region) => region.name === "Subtotal area");
+      const amountColumn = prepared.regions.find((region) => region.name === "Subtotal amount column");
       const retries = [
         { name: "Original photo, sparse text", image: blob, mode: "11" },
         { name: "Original photo, single block", image: blob, mode: "6" },
-        ...(subtotalRegion ? [{ name: "Subtotal area, sparse text", image: subtotalRegion.image, mode: "11" }] : [])
+        ...(subtotalRegion ? [{ name: "Subtotal area, sparse text", image: subtotalRegion.image, mode: "11" }] : []),
+        ...(amountColumn ? [
+          { name: "Subtotal amount column, single column", image: amountColumn.image, mode: "4", whitelist: "0123456789.$," },
+          { name: "Subtotal amount column, sparse digits", image: amountColumn.image, mode: "11", whitelist: "0123456789.$," }
+        ] : [])
       ];
       for (const retry of retries) {
         $("#camera-message").textContent = `Checking ${retry.name.toLowerCase()} for the subtotal.`;
         try {
-          const pass = await worker.recognize(retry.image, { tessedit_pageseg_mode: retry.mode }, { blocks: true });
+          const options = { tessedit_pageseg_mode: retry.mode };
+          if (retry.whitelist) options.tessedit_char_whitelist = retry.whitelist;
+          const pass = await worker.recognize(retry.image, options, { blocks: true });
           const retryText = pass.data.text || "";
           if (retryText) recognizedTexts.push(`[${retry.name}]\n${retryText}`);
           result.price = extractPretaxPrice(retryText.split(/\r?\n/));
+          if (!result.price) {
+            result.price = priceFromAmountColumn(retryText, recognizedTexts.join("\n"));
+          }
           if (!result.price) await trySubtotalRow(retry.image, pass.data);
           if (result.price) break;
         } catch (error) {
