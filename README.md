@@ -10,7 +10,7 @@ Serve this directory over HTTPS (or `localhost`) so the browser can grant camera
 python3 -m http.server 8080
 ```
 
-Open `http://localhost:8080`. Use the settings button to choose the first day of a known pay period; Full Sets then run in consecutive 14-day periods from that anchor.
+Open `http://localhost:8080`.
 
 ## Ticket scanning and review
 
@@ -21,6 +21,8 @@ Use **Scan a ticket** to capture an image in the app, or select an existing phot
 Potential duplicates are flagged for review by matching customer/date or date/price; the user decides whether the ticket is a separate job. Reports include verified jobs only and can be printed/saved as PDF or exported as CSV. The earnings summary distinguishes confirmed commission from projected commission, which includes jobs still awaiting review.
 
 Use **Mark Full Set complete** after reviewing all tickets in that set. The report then shows the earliest and latest verified completion dates, rather than the pay-period boundaries. Reopen the set to hide that range; adding, deleting, or changing a job also reopens affected sets so they can be reviewed again. Completion status is included in backups.
+
+Use the arrows beside **Full Set** to browse saved sets. At the newest set, the right arrow offers to create another blank set. Jobs stay in the set being viewed, regardless of completion date; select Week 1 or Week 2 during review, and the day is determined from the date. Existing jobs and older backups are grouped into sets using their former pay-period dates during migration.
 
 ## Data and privacy
 

@@ -18,7 +18,7 @@
         <span class="brand-mark">f.</span>
         <span>fieldnotes</span>
       </a>
-      <button class="icon-button" id="settings-button" aria-label="Pay period settings" title="Pay period settings">
+      <button class="icon-button" id="settings-button" aria-label="Settings" title="Settings">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8.6 8.6 0 0 1-1.5.9l-.3 1.8h-2.8l-.3-1.8a8.6 8.6 0 0 1-1.5-.9l-1.7.7-1.4-2.4 1.4-1.1a7.5 7.5 0 0 1 0-1.8l-1.4-1.1 1.4-2.4 1.7.7a8.6 8.6 0 0 1 1.5-.9l.3-1.8h2.8l.3 1.8a8.6 8.6 0 0 1 1.5.9l1.7-.7 1.4 2.4-1.4 1.1a7.5 7.5 0 0 1 0 1.7Z"/></svg>
       </button>
     </header>
@@ -30,9 +30,9 @@
             <p class="eyebrow">YOUR PAY PERIOD</p>
             <h1 id="summary-heading">Full Set <span id="set-number">—</span></h1>
           </div>
-          <div class="set-nav" aria-label="Browse pay periods">
-            <button class="icon-button light" id="previous-set" aria-label="Previous pay period">‹</button>
-            <button class="icon-button light" id="next-set" aria-label="Next pay period">›</button>
+          <div class="set-nav" aria-label="Browse Full Sets">
+            <button class="icon-button light" id="previous-set" aria-label="Previous Full Set">‹</button>
+            <button class="icon-button light" id="next-set" aria-label="Next Full Set">›</button>
           </div>
         </div>
         <div class="summary-stats">
@@ -163,6 +163,7 @@
           <label class="wide">Job address<input id="field-address" autocomplete="street-address" placeholder="Street address"></label>
           <label>Job price <span class="hint">before tax</span><span class="money-input"><span>$</span><input id="field-price" inputmode="decimal" type="number" min="0" step="0.01" placeholder="Enter amount"></span></label>
           <label>Completed on<input id="field-date" type="date" required></label>
+          <label>Week<select id="field-week" required><option value="">Choose week</option><option value="1">Week 1</option><option value="2">Week 2</option></select></label>
         </div>
         <p id="date-assignment" class="date-assignment"></p>
         <div id="duplicate-warning" class="duplicate-warning hidden"></div>
@@ -177,10 +178,7 @@
 
     <dialog id="settings-dialog" class="modal settings-modal">
       <form id="settings-form">
-        <div class="modal-top"><div><p class="eyebrow">SET UP YOUR CALENDAR</p><h2>Pay period settings</h2></div><button class="icon-button" type="button" id="close-settings" aria-label="Close">×</button></div>
-        <p class="muted">Choose the first day of a known pay period. Every Full Set will run for 14 days from that date.</p>
-        <label>Pay period anchor date<input id="anchor-date" type="date" required></label>
-        <div class="form-actions"><span class="spacer"></span><button class="primary-button" type="submit">Save settings</button></div>
+        <div class="modal-top"><div><p class="eyebrow">YOUR APP</p><h2>Settings</h2></div><button class="icon-button" type="button" id="close-settings" aria-label="Close">×</button></div>
         <section class="data-tools" aria-labelledby="gallery-tools-heading">
           <p class="eyebrow" id="gallery-tools-heading">TICKET PHOTOS</p>
           <p class="muted">Review every photo used for matching, check its clarity, and choose which one the scanner reads.</p>

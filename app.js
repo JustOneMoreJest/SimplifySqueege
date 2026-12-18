@@ -15,8 +15,8 @@ const parseLocalDate = (value) => {
 };
 const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
+let needsMigration = false;
 let data = loadData();
-let activeOffset = 0;
 let reportMode = "minimal";
 let referenceRate = 15;
 let currentEditId = null;
@@ -41,16 +41,23 @@ function loadData() {
     const anchor = new Date(2020, 0, 6, 12);
     const periods = Math.floor((monday - anchor) / (14 * 86400000));
     anchor.setDate(anchor.getDate() + periods * 14);
-    return {
+    const loaded = {
       jobs: Array.isArray(saved.jobs) ? saved.jobs : [],
       anchorDate: saved.anchorDate || localDateString(anchor),
       nextJobNumber: Number(saved.nextJobNumber) || 1,
       photoMeta: saved.photoMeta && typeof saved.photoMeta === "object" && !Array.isArray(saved.photoMeta) ? saved.photoMeta : {},
-      completedSets: Array.isArray(saved.completedSets) ? saved.completedSets.filter(isValidDateString) : []
+      ...("sets" in saved ? { sets: saved.sets, selectedSetId: saved.selectedSetId } : {
+        completedSets: Array.isArray(saved.completedSets) ? saved.completedSets.filter(isValidDateString) : []
+      })
     };
+    if (!("sets" in saved)) {
+      needsMigration = true;
+      return migrateLegacyData(loaded);
+    }
+    return loaded;
   } catch (error) {
     console.error("Could not read saved job data.", error);
-    return { jobs: [], anchorDate: localDateString(new Date()), nextJobNumber: 1, photoMeta: {}, completedSets: [] };
+    return migrateLegacyData({ jobs: [], anchorDate: localDateString(new Date()), nextJobNumber: 1, photoMeta: {}, completedSets: [] });
   }
 }
 
@@ -156,10 +163,33 @@ function periodStartForDate(date, anchorDate = data.anchorDate) {
   return localDateString(start);
 }
 
+function migrateLegacyData(legacy) {
+  const grouped = new Map();
+  const currentKey = periodStartForDate(new Date(), legacy.anchorDate);
+  for (const job of legacy.jobs) {
+    const date = isValidDateString(job.completionDate) ? parseLocalDate(job.completionDate) : null;
+    const key = date ? periodStartForDate(date, legacy.anchorDate) : currentKey;
+    if (!grouped.has(key)) grouped.set(key, []);
+    const week = date && calendarDay(date) - calendarDay(parseLocalDate(key)) >= 7 ? 2 : 1;
+    grouped.get(key).push({ ...job, setId: `legacy-${key}`, week });
+  }
+  if (!grouped.size) grouped.set(currentKey, []);
+  const sets = [...grouped.keys()].sort().map((key) => ({
+    id: `legacy-${key}`,
+    completed: (legacy.completedSets || []).includes(key) &&
+      grouped.get(key).length > 0 && grouped.get(key).every((job) => job.status === "verified")
+  }));
+  const { completedSets, ...rest } = legacy;
+  return { ...rest, jobs: [...grouped.values()].flat(), sets, selectedSetId: sets[sets.length - 1].id };
+}
+
+function currentSet() {
+  return data.sets.find((set) => set.id === data.selectedSetId) || data.sets[data.sets.length - 1];
+}
+
 function reopenSetsForJobs(jobs) {
-  const affected = new Set(jobs.filter((job) => job && isValidDateString(job.completionDate))
-    .map((job) => periodStartForDate(parseLocalDate(job.completionDate))));
-  return data.completedSets.filter((key) => !affected.has(key));
+  const affected = new Set(jobs.filter(Boolean).map((job) => job.setId));
+  return data.sets.map((set) => affected.has(set.id) ? { ...set, completed: false } : set);
 }
 
 function verifiedDateRange(jobs, completed) {
@@ -174,33 +204,13 @@ function verifiedDateRange(jobs, completed) {
     : periodLabel(first, last);
 }
 
-function periodFor(offset = activeOffset) {
-  const anchor = parseLocalDate(data.anchorDate);
-  const today = new Date();
-  today.setHours(12, 0, 0, 0);
-  const currentIndex = Math.floor((calendarDay(today) - calendarDay(anchor)) / 14);
-  const start = new Date(anchor);
-  start.setDate(anchor.getDate() + (currentIndex + offset) * 14);
-  const end = new Date(start);
-  end.setDate(start.getDate() + 13);
-  const setNumber = currentIndex + offset + 1;
-  return { start, end, setNumber };
-}
-
 function currentJobs() {
-  const { start, end } = periodFor();
-  return data.jobs.filter((job) => {
-    if (!job.completionDate) return false;
-    const date = parseLocalDate(job.completionDate);
-    return date >= start && date <= end;
-  });
+  return data.jobs.filter((job) => job.setId === currentSet().id);
 }
 
 function jobWeekDay(job) {
-  const date = parseLocalDate(job.completionDate);
-  const start = periodFor().start;
-  const dayOffset = Math.round((date - start) / 86400000);
-  return { week: dayOffset < 7 ? 1 : 2, day: DAY_NAMES[(date.getDay() + 6) % 7] };
+  const date = isValidDateString(job.completionDate) ? parseLocalDate(job.completionDate) : null;
+  return { week: job.week, day: date ? DAY_NAMES[(date.getDay() + 6) % 7] : "" };
 }
 
 function periodLabel(start, end) {
@@ -213,14 +223,17 @@ function periodLabel(start, end) {
 }
 
 function render() {
-  const period = periodFor();
+  const set = currentSet();
+  const setNumber = data.sets.findIndex((item) => item.id === set.id) + 1;
   const jobs = currentJobs();
   const verified = jobs.filter((job) => job.status === "verified");
   const pending = jobs.filter((job) => job.status !== "verified");
-  const completed = data.completedSets.includes(localDateString(period.start));
+  const completed = set.completed;
   const confirmedIncome = verified.reduce((total, job) => total + Number(job.price || 0), 0);
   const projectedIncome = jobs.reduce((total, job) => total + Number(job.price || 0), 0);
-  $("#set-number").textContent = `#${String(period.setNumber).padStart(3, "0")}`;
+  $("#set-number").textContent = `#${setNumber}`;
+  $("#previous-set").disabled = setNumber === 1;
+  $("#next-set").setAttribute("aria-label", setNumber === data.sets.length ? "Create a new Full Set" : "Next Full Set");
   $("#income-total").textContent = money(projectedIncome);
   $("#confirmed-commission").textContent = money(confirmedIncome * .15);
   $("#projected-commission").textContent = money(projectedIncome * .15);
@@ -358,12 +371,13 @@ function renderReport(jobs) {
   const verified = jobs.filter((job) => job.status === "verified");
   const total = verified.reduce((sum, job) => sum + Number(job.price || 0), 0);
   const content = $("#report-content");
-  const period = periodFor();
+  const set = currentSet();
+  const setNumber = data.sets.findIndex((item) => item.id === set.id) + 1;
   content.replaceChildren();
   const title = document.createElement("div");
   title.className = "report-title";
-  const range = verifiedDateRange(jobs, data.completedSets.includes(localDateString(period.start)));
-  title.textContent = `BIWEEKLY PAY REPORT ${String(period.setNumber).padStart(3, "0")}${range ? ` · ${range}` : ""}`;
+  const range = verifiedDateRange(jobs, set.completed);
+  title.textContent = `BIWEEKLY PAY REPORT ${setNumber}${range ? ` · ${range}` : ""}`;
   content.append(title);
   if (!verified.length) {
     const empty = document.createElement("p");
@@ -1038,16 +1052,8 @@ function updateDateAssignment() {
     return;
   }
   const selected = parseLocalDate(date);
-  const { start, end } = periodFor();
-  if (selected < start || selected > end) {
-    const offset = Math.floor((calendarDay(selected) - calendarDay(start)) / 14);
-    const target = periodFor(activeOffset + offset);
-    const dayIndex = calendarDay(selected) - calendarDay(target.start);
-    $("#date-assignment").textContent = `Week ${dayIndex < 7 ? "1" : "2"} · ${DAY_NAMES[(selected.getDay() + 6) % 7]} · another Full Set (${periodLabel(target.start, target.end)})`;
-    return;
-  }
-  const index = calendarDay(selected) - calendarDay(start);
-  $("#date-assignment").textContent = `Week ${index < 7 ? "1" : "2"} · ${DAY_NAMES[(selected.getDay() + 6) % 7]} · Actual completion date`;
+  const week = $("#field-week").value;
+  $("#date-assignment").textContent = `${week ? `Week ${week} · ` : ""}${DAY_NAMES[(selected.getDay() + 6) % 7]} · Actual completion date`;
 }
 
 function updateDuplicateWarning() {
@@ -1072,16 +1078,13 @@ async function openJobEditor(id = null, defaults = {}) {
   $("#job-dialog-title").textContent = existing ? "Edit job" : defaults.photoId ? "Review ticket" : "Add job";
   $("#save-pending").classList.toggle("hidden", existing?.status === "verified");
   $("#approve-job").textContent = existing?.status === "verified" ? "Save changes" : "Approve job";
-  const today = new Date();
-  const activePeriod = periodFor();
-  today.setHours(12, 0, 0, 0);
-  const defaultDate = today >= activePeriod.start && today <= activePeriod.end ? localDateString(today) : localDateString(activePeriod.start);
   $("#field-customer").value = existing?.customer || defaults.customer || "";
   $("#field-address").value = existing?.address || defaults.address || "";
   $("#field-price").value = existing?.price ?? defaults.price ?? "";
+  $("#field-week").value = String(existing?.week || defaults.week || "");
   $("#field-date").value = existing?.completionDateConfirmed === false
     ? ""
-    : existing?.completionDate || defaults.completionDate || defaultDate;
+    : existing?.completionDate || defaults.completionDate || "";
   if (existing?.photoId || defaults.photoId) {
     const image = await getPhoto(existing?.photoId || defaults.photoId).catch((error) => {
       console.error(error);
@@ -1142,10 +1145,6 @@ async function useCapturedPhoto() {
     } catch (error) {
       console.error("Could not assess ticket photo clarity.", error);
     }
-    const activePeriod = periodFor();
-    const today = new Date();
-    today.setHours(12, 0, 0, 0);
-    const defaultDate = today >= activePeriod.start && today <= activePeriod.end ? localDateString(today) : localDateString(activePeriod.start);
     const scannedJob = {
       id: uid(),
       number: data.nextJobNumber,
@@ -1153,19 +1152,21 @@ async function useCapturedPhoto() {
       address: scan.address,
       price: scan.price === "" ? "" : Number(scan.price),
       ocrText: scan.text,
-      completionDate: scan.completionDate || defaultDate,
+      completionDate: scan.completionDate || "",
       completionDateConfirmed: false,
       status: "awaiting-review",
+      setId: currentSet().id,
+      week: null,
       photoId,
       extraPhotoIds: [],
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
-    const dataBeforeScanCount = data.completedSets.length;
+    const reopened = currentSet().completed;
     const nextData = {
       ...data,
       jobs: [...data.jobs, scannedJob],
-      completedSets: reopenSetsForJobs([scannedJob]),
+      sets: reopenSetsForJobs([scannedJob]),
       nextJobNumber: data.nextJobNumber + 1
     };
     if (!saveData(nextData)) {
@@ -1177,7 +1178,7 @@ async function useCapturedPhoto() {
     $("#camera-dialog").close();
     clearStagedPhoto();
     await openJobEditor(scannedJob.id, { ocrMessage: scan.message + duplicateNote });
-    if (nextData.completedSets.length < dataBeforeScanCount) showToast("Full Set reopened because a ticket was added.");
+    if (reopened) showToast("Full Set reopened because a ticket was added.");
   } catch (error) {
     console.error(error);
     showToast(error.message || "Could not save the photo.");
@@ -1193,6 +1194,7 @@ async function saveJob(status) {
   const priceInput = $("#field-price").value.trim();
   const price = priceInput === "" ? null : Number(priceInput);
   const completionDate = $("#field-date").value;
+  const week = Number($("#field-week").value);
   $("#field-date").setCustomValidity(completionDate ? "" : "Select the date the job was actually completed.");
   $("#field-customer").setCustomValidity(status === "verified" && !customer ? "Add the customer before approving this job." : "");
   $("#field-price").setCustomValidity(status === "verified" && (price === null || !Number.isFinite(price) || price < 0) ? "Enter the pre-tax job price before approving this job." : "");
@@ -1210,25 +1212,23 @@ async function saveJob(status) {
     number: current?.number || data.nextJobNumber,
     customer, address, price: price === null ? null : Math.round((Number.isFinite(price) && price >= 0 ? price : 0) * 100) / 100, completionDate,
     ocrText: current?.ocrText || "", completionDateConfirmed: true,
-    status,
+    status, week, setId: current?.setId || currentSet().id,
     photoId: current?.photoId || null,
     extraPhotoIds: current?.extraPhotoIds || [],
     createdAt: current?.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
-  const changed = !current || ["customer", "address", "price", "completionDate", "completionDateConfirmed", "status"]
+  const changed = !current || ["customer", "address", "price", "completionDate", "completionDateConfirmed", "status", "week"]
     .some((key) => current[key] !== job[key]);
-  const completedSets = changed ? reopenSetsForJobs([current, job]) : data.completedSets;
-  const reopened = completedSets.length < data.completedSets.length;
+  const reopened = changed && data.sets.some((set) => set.id === job.setId && set.completed);
+  const sets = changed ? reopenSetsForJobs([current, job]) : data.sets;
   const nextData = {
     ...data,
     jobs: current ? data.jobs.map((item) => item.id === current.id ? job : item) : [...data.jobs, job],
-    completedSets,
+    sets,
     nextJobNumber: data.nextJobNumber + (current ? 0 : 1)
   };
   if (!saveData(nextData)) return;
-  const activeStart = periodFor().start;
-  activeOffset += Math.floor((calendarDay(parseLocalDate(completionDate)) - calendarDay(activeStart)) / 14);
   closeJobEditor();
   render();
   showToast(reopened ? "Job saved. The affected Full Set was reopened." : status === "verified" ? "Job approved and added to your Full Set." : "Job saved for review.");
@@ -1272,9 +1272,9 @@ async function deleteJob() {
   if (!job || !window.confirm(`Delete ${job.customer || "this job"} and its ticket photo? This cannot be undone.`)) return;
   const photoMeta = { ...data.photoMeta };
   for (const id of jobPhotoIds(job)) delete photoMeta[id];
-  const completedSets = reopenSetsForJobs([job]);
-  const reopened = completedSets.length < data.completedSets.length;
-  const nextData = { ...data, photoMeta, completedSets, jobs: data.jobs.filter((item) => item.id !== job.id) };
+  const reopened = data.sets.some((set) => set.id === job.setId && set.completed);
+  const sets = reopenSetsForJobs([job]);
+  const nextData = { ...data, photoMeta, sets, jobs: data.jobs.filter((item) => item.id !== job.id) };
   if (!saveData(nextData)) return;
   try {
     await Promise.all(jobPhotoIds(job).map(deletePhoto));
@@ -1340,7 +1340,7 @@ function exportCsv() {
   const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download = `full-set-${String(periodFor().setNumber).padStart(3, "0")}.csv`;
+  link.download = `full-set-${data.sets.findIndex((set) => set.id === currentSet().id) + 1}.csv`;
   link.click();
   URL.revokeObjectURL(url);
   showToast("Verified jobs exported as CSV.");
@@ -1371,13 +1371,13 @@ function isValidDateString(value) {
 }
 
 function validateBackup(payload) {
-  if (!payload || payload.format !== "fieldnotes-backup" || payload.version !== 1) {
+  if (!payload || payload.format !== "fieldnotes-backup" || ![1, 2].includes(payload.version)) {
     throw new Error("This is not a supported Fieldnotes backup file.");
   }
   const backupData = payload.data;
   if (!backupData || !Array.isArray(backupData.jobs) || !isValidDateString(backupData.anchorDate) ||
       !Number.isInteger(backupData.nextJobNumber) || backupData.nextJobNumber < 1 || !Array.isArray(payload.photos) ||
-      !(backupData.completedSets == null || (Array.isArray(backupData.completedSets) &&
+      !(payload.version !== 1 || backupData.completedSets == null || (Array.isArray(backupData.completedSets) &&
         backupData.completedSets.every(isValidDateString) &&
         new Set(backupData.completedSets).size === backupData.completedSets.length))) {
     throw new Error("The backup file is missing required job or pay-period data.");
@@ -1418,16 +1418,39 @@ function validateBackup(payload) {
     }
   }
   const photoMeta = backupData.photoMeta && typeof backupData.photoMeta === "object" && !Array.isArray(backupData.photoMeta) ? backupData.photoMeta : {};
-  const completedSets = backupData.completedSets || [];
-  for (const key of completedSets) {
-    const jobs = backupData.jobs.filter((job) => job.completionDate &&
-      periodStartForDate(parseLocalDate(job.completionDate), backupData.anchorDate) === key);
-    if (periodStartForDate(parseLocalDate(key), backupData.anchorDate) !== key ||
-        !jobs.length || jobs.some((job) => job.status !== "verified")) {
+  if (payload.version === 1) {
+    const completedSets = backupData.completedSets || [];
+    for (const key of completedSets) {
+      const jobs = backupData.jobs.filter((job) => job.completionDate &&
+        periodStartForDate(parseLocalDate(job.completionDate), backupData.anchorDate) === key);
+      if (periodStartForDate(parseLocalDate(key), backupData.anchorDate) !== key ||
+          !jobs.length || jobs.some((job) => job.status !== "verified")) {
+        throw new Error("The backup contains an invalid completed Full Set.");
+      }
+    }
+    return { data: migrateLegacyData({ ...backupData, photoMeta, completedSets }), photos };
+  }
+  if (!Array.isArray(backupData.sets) || !backupData.sets.length) throw new Error("The backup contains no Full Sets.");
+  const setIds = new Set();
+  for (const set of backupData.sets) {
+    if (!set || typeof set.id !== "string" || !set.id || setIds.has(set.id) || typeof set.completed !== "boolean") {
+      throw new Error("The backup contains an invalid Full Set.");
+    }
+    setIds.add(set.id);
+  }
+  if (!setIds.has(backupData.selectedSetId)) throw new Error("The backup has an invalid selected Full Set.");
+  for (const job of backupData.jobs) {
+    if (!setIds.has(job.setId) || !([1, 2].includes(job.week) || (job.week === null && job.status !== "verified"))) {
+      throw new Error("A job in the backup has an invalid Full Set or week.");
+    }
+  }
+  for (const set of backupData.sets) {
+    const jobs = backupData.jobs.filter((job) => job.setId === set.id);
+    if (set.completed && (!jobs.length || jobs.some((job) => job.status !== "verified"))) {
       throw new Error("The backup contains an invalid completed Full Set.");
     }
   }
-  return { data: { ...backupData, photoMeta, completedSets }, photos };
+  return { data: { ...backupData, photoMeta }, photos };
 }
 
 async function exportBackup() {
@@ -1440,7 +1463,7 @@ async function exportBackup() {
   })));
   const backup = {
     format: "fieldnotes-backup",
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     data: backupData,
     photos: photoData
@@ -1476,7 +1499,6 @@ async function importBackup(file) {
     throw error;
   }
   data = backup.data;
-  activeOffset = 0;
   $("#settings-dialog").close();
   render();
   showToast("Backup restored. Your jobs and ticket photos are ready.");
@@ -1497,7 +1519,6 @@ async function resetAllAppData() {
     throw error;
   }
   data = loadData();
-  activeOffset = 0;
   referenceRate = 15;
   $("#settings-dialog").close();
   render();
@@ -1817,6 +1838,7 @@ $("#field-date").addEventListener("change", () => {
   updateDateAssignment();
   updateDuplicateWarning();
 });
+$("#field-week").addEventListener("change", updateDateAssignment);
 $("#field-customer").addEventListener("input", () => {
   $("#field-customer").setCustomValidity("");
   updateDuplicateWarning();
@@ -1825,14 +1847,25 @@ $("#field-price").addEventListener("input", () => {
   $("#field-price").setCustomValidity("");
   updateDuplicateWarning();
 });
-$("#previous-set").addEventListener("click", () => { activeOffset--; render(); });
+$("#previous-set").addEventListener("click", () => {
+  const index = data.sets.findIndex((set) => set.id === currentSet().id);
+  if (index > 0 && saveData({ ...data, selectedSetId: data.sets[index - 1].id })) render();
+});
 $("#next-set").addEventListener("click", () => {
-  if (activeOffset < 0) activeOffset++;
+  const index = data.sets.findIndex((set) => set.id === currentSet().id);
+  if (index + 1 < data.sets.length) {
+    if (saveData({ ...data, selectedSetId: data.sets[index + 1].id })) render();
+    return;
+  }
+  if (!window.confirm("Create a new blank Full Set?")) return;
+  const set = { id: uid(), completed: false };
+  if (!saveData({ ...data, sets: [...data.sets, set], selectedSetId: set.id })) return;
   render();
+  showToast("New Full Set created.");
 });
 $("#complete-set").addEventListener("click", () => {
-  const key = localDateString(periodFor().start);
-  const completed = data.completedSets.includes(key);
+  const selected = currentSet();
+  const completed = selected.completed;
   const jobs = currentJobs();
   if (!completed && !jobs.some((job) => job.status === "verified")) {
     showToast("Approve at least one job before completing this Full Set.");
@@ -1842,8 +1875,8 @@ $("#complete-set").addEventListener("click", () => {
     showToast("Review or remove the remaining unverified tickets before completing this Full Set.");
     return;
   }
-  const completedSets = completed ? data.completedSets.filter((item) => item !== key) : [...data.completedSets, key];
-  if (!saveData({ ...data, completedSets })) return;
+  const sets = data.sets.map((set) => set.id === selected.id ? { ...set, completed: !completed } : set);
+  if (!saveData({ ...data, sets })) return;
   render();
   showToast(completed ? "Full Set reopened." : "Full Set complete.");
 });
@@ -1864,23 +1897,9 @@ $("#detailed-tab").addEventListener("click", () => setReportMode("detailed"));
 $("#print-report").addEventListener("click", () => window.print());
 $("#export-report").addEventListener("click", exportCsv);
 $("#settings-button").addEventListener("click", () => {
-  $("#anchor-date").value = data.anchorDate;
   $("#settings-dialog").showModal();
 });
 $("#close-settings").addEventListener("click", () => $("#settings-dialog").close());
-$("#settings-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  const anchorDate = $("#anchor-date").value;
-  if (!anchorDate) return;
-  const completedSets = data.completedSets.filter((key) => periodStartForDate(parseLocalDate(key), anchorDate) === key);
-  const reopened = completedSets.length < data.completedSets.length;
-  const nextData = { ...data, anchorDate, completedSets };
-  if (!saveData(nextData)) return;
-  activeOffset = 0;
-  $("#settings-dialog").close();
-  render();
-  showToast(reopened ? "Pay periods updated. Affected Full Sets were reopened." : "Pay period dates updated.");
-});
 $("#export-backup").addEventListener("click", () => {
   exportBackup().catch((error) => {
     console.error("Could not export a full backup.", error);
@@ -1904,6 +1923,7 @@ $("#reset-data").addEventListener("click", () => {
   });
 });
 
+if (needsMigration) saveData();
 render();
 
 if ("serviceWorker" in navigator && location.protocol !== "file:") {
